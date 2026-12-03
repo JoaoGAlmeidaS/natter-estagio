@@ -8,14 +8,11 @@
 Pulado se o banco do .env não responder: ``docker compose up -d postgres``.
 """
 
-import uuid
-from contextlib import contextmanager
-
 import pytest
-from sqlalchemy import create_engine, insert, inspect, select, text
+from pg_temporario import MOTIVO_PULO, pg_disponivel, schema_temporario
+from sqlalchemy import insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
-from comex import config
 from comex.db.engine import SchemaDivergente, conferir_colunas, criar_schema, resumo
 from comex.db.models import (
     VIEW_COMERCIO,
@@ -28,57 +25,18 @@ from comex.db.models import (
     FatoImportacao,
 )
 
-PREFIXO_SCHEMA = "teste_"
-
-
-def _pg_disponivel() -> bool:
-    try:
-        engine = create_engine(config.PG_URL, connect_args={"connect_timeout": 3})
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        engine.dispose()
-        return True
-    except Exception:  # sem .env, container parado, senha errada...
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _pg_disponivel(), reason="PostgreSQL indisponível: docker compose up -d postgres"
-)
-
-
-@pytest.fixture(scope="module")
-def admin():
-    eng = create_engine(config.PG_URL)
-    yield eng
-    eng.dispose()
-
-
-@contextmanager
-def _schema_temporario(admin):
-    """Engine com ``search_path`` num schema descartável, apagado na saída."""
-    schema = f"{PREFIXO_SCHEMA}{uuid.uuid4().hex[:10]}"
-    with admin.begin() as c:
-        c.execute(text(f'CREATE SCHEMA "{schema}"'))
-    eng = create_engine(config.PG_URL, connect_args={"options": f"-csearch_path={schema}"})
-    try:
-        yield eng
-    finally:
-        eng.dispose()
-        assert schema.startswith(PREFIXO_SCHEMA)  # trava: só apaga o schema criado aqui
-        with admin.begin() as c:
-            c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+pytestmark = pytest.mark.skipif(not pg_disponivel(), reason=MOTIVO_PULO)
 
 
 @pytest.fixture
-def vazio(admin):
-    with _schema_temporario(admin) as eng:
+def vazio(pg_admin):
+    with schema_temporario(pg_admin) as eng:
         yield eng
 
 
 @pytest.fixture(scope="module")
-def esquema(admin):
-    with _schema_temporario(admin) as eng:
+def esquema(pg_admin):
+    with schema_temporario(pg_admin) as eng:
         criar_schema(eng)
         with eng.begin() as c:
             # executemany exige as mesmas chaves em todas as linhas

@@ -5,6 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
+from pg_temporario import MOTIVO_PULO, pg_disponivel
+from sqlalchemy import create_engine
+
+from comex import config
 
 
 def _erro(codigo: str, status: int, operacao: str) -> ClientError:
@@ -92,3 +96,13 @@ class LakeFalso:
 @pytest.fixture
 def lake_falso():
     return LakeFalso
+
+
+@pytest.fixture(scope="session")
+def pg_admin():
+    """Engine do banco do .env para criar e apagar os schemas ``teste_*`` (ver pg_temporario)."""
+    if not pg_disponivel():
+        pytest.skip(MOTIVO_PULO)
+    eng = create_engine(config.PG_URL)
+    yield eng
+    eng.dispose()

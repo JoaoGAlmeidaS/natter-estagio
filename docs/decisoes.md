@@ -1,6 +1,97 @@
 # Decisões do projeto
 
-Registro das decisões que não dá para deduzir só lendo o código. As seções de modelagem (códigos SH4, chaves, reexecução e validação) entram nas próximas fases. As fontes e o layout dos dados estão em [fontes.md](fontes.md).
+Registro das decisões que não dá para deduzir só lendo o código. As seções de modelo relacional, reexecução e validação entram nas próximas fases. As fontes e o layout dos dados estão em [fontes.md](fontes.md).
+
+## Seleção dos produtos (SH4)
+
+### Escopo e restrição
+
+**Escopo:** o produto agrícola e o complexo soja, ou seja, grão, farelo e óleo de soja, grão de milho e pluma de algodão com seus desperdícios e a fibra cardada ou penteada.
+
+**Restrição:** a base municipal do Comex Stat só informa o **SH4**. Não existe NCM nem SH6 por município, então a decisão é tomada SH4 a SH4, e nenhuma operação recebe NCM.
+
+Um SH4 entra só se passar nos dois critérios:
+
+1. **Pureza:** todos os SH6 do SH4 são do produto. Se o produto divide o SH4 com outras mercadorias (SH4 "misto"), não há como separar a parte dele sem inventar dados. O SH4 inteiro fica de fora para não superestimar valores.
+2. **Escopo:** o SH4 é o produto agrícola ou sua primeira transformação. Têxteis industrializados ficam de fora, mesmo quando são 100% algodão.
+
+### Método
+
+1. **Busca:** em `NCM_SH.csv` (6.620 SH6 e 1.274 SH4), procurei os SH4 cujo nome, ou o nome de algum SH6 filho, cita o produto.
+   - A comparação é sem acento e com **limite de palavra**: `\bsoja\b`, `\bmilho\b`, `\balgod`.
+   - Sem o limite, "milho" casaria com "to**milho**" e traria o SH4 0910 (especiarias), um falso positivo.
+2. **Resultado:** 5 candidatos para soja, 11 para milho e 66 para algodão, ou 81 SH4 distintos (o 2306 aparece em milho e em algodão).
+3. **Classificação:** cada candidato foi classificado pela lista dos seus SH6, que está nas tabelas abaixo.
+   - Os testes garantem que todo candidato tem uma decisão registrada (`tests/test_produtos.py`).
+
+O FOB das tabelas foi medido com DuckDB sobre os arquivos brutos de 2010 a 2026 (2026 só até outubro), em todos os municípios.
+
+### Incluídos: 7 SH4 puros
+
+| SH4 | Produto | Categoria | SH6 (todos do produto) | EXP US$ bi | IMP US$ bi |
+|---|---|---|---|---:|---:|
+| 1201 | soja | grão | 120100\*, 120110 (para semeadura), 120190 | 515,58 | 3,02 |
+| 2304 | soja | farelo | 230400 (tortas e resíduos da extração do óleo de soja) | 120,00 | 0,04 |
+| 1507 | soja | óleo | 150710 (em bruto), 150790 (refinado e frações) | 27,19 | 0,74 |
+| 1005 | milho | grão | 100510 (para semeadura), 100590 | 103,52 | 4,43 |
+| 5201 | algodão | pluma | 520100 (não cardado nem penteado) | 42,80 | 0,75 |
+| 5202 | algodão | desperdícios | 520210, 520291, 520299 | 0,08 | 0,07 |
+| 5203 | algodão | cardado/penteado | 520300 | 0,01 | 0,02 |
+| **total** | | | | **809,18** | **9,07** |
+
+\* 120100 é um código de uma versão antiga do SH que a tabela ainda lista. A descrição dele é "Soja, mesmo triturada".
+
+### Excluídos: SH4 mistos fora do setor têxtil
+
+| SH4 | Do produto (SH6) | Divide o SH4 com | EXP US$ bi |
+|---|---|---|---:|
+| 1207 | semente de algodão (120720/120721/120729) | palmiste, rícino, gergelim, mostarda e outras oleaginosas | 1,91 |
+| 1515 | óleo de milho (151521/151529) | linhaça, rícino, tungue, gergelim, jojoba | 1,48 |
+| 2302 | farelo de milho (230210) | farelos de arroz, trigo, outros cereais e leguminosas | 0,98 |
+| 1108 | amido de milho (110812) | amidos de trigo, batata, mandioca; inulina | 0,59 |
+| 1102 | farinha de milho (110220) | farinhas de centeio, arroz e outros cereais | 0,56 |
+| 2005 | milho doce (200580) | batata, ervilha, feijão, aspargo, azeitona etc. | 0,48 |
+| 2103 | molho de soja (210310) | ketchup, mostarda, maionese e condimentos | 0,37 |
+| 1904 | flocos de milho (190410) | outros cereais expandidos, bulgur, preparações | 0,30 |
+| 1404 | línteres de algodão (140420) | matérias para tinturaria e outros vegetais n.e. | 0,25 |
+| 1104 | grãos de milho trabalhados (110423) | cevada, aveia, outros cereais, germes | 0,15 |
+| 1512 | óleo de algodão (151221/151229) | óleos de girassol e de cártamo | 0,10 |
+| 1103 | grumos e sêmolas de milho (110313) | trigo, aveia, arroz, pellets | 0,09 |
+| 4706 | pasta de línteres (470610) | pastas de papel reciclado, bambu e outras celuloses | 0,03 |
+| 1208 | farinha de soja (120810) | farinhas de outras sementes oleaginosas | 0,02 |
+| 2306 | tortas de algodão (230610) e de germe de milho (230670) | tortas de linhaça, girassol, colza, coco, palmiste | 0,02 |
+| 0710 | milho doce congelado (071040) | batata, ervilha, feijão, espinafre congelados | 0,01 |
+| **total** | | | **7,34** |
+
+Somados, os mistos fora do setor têxtil exportaram US$ 7,3 bi no período, **menos de 1% dos US$ 809 bi dos incluídos**. E esse valor ainda inclui as outras mercadorias de cada SH4. A exclusão quase não muda os totais e evita atribuir ao produto o que é de outra mercadoria.
+
+### Excluídos: têxteis (58 SH4)
+
+- **Capítulo 52, puros de algodão mas industrializados (9 SH4):** 5204 a 5212, ou seja, linhas, fios e tecidos. Exportaram cerca de US$ 2,5 bi no período. Ficam fora por escopo (produto têxtil, não agrícola). Podem virar uma opção futura.
+- **Capítulos 54 a 63 (49 SH4):** tecidos de fibras sintéticas, malhas, vestuário e roupa de casa, nos quais o algodão aparece só como um dos componentes. Ficam fora por escopo e por serem mistos.
+
+### Como reproduzir
+
+```bash
+python -m comex.produtos            # classificação de todos os candidatos e os SH6 de cada um (Markdown)
+pytest tests/test_produtos.py       # existência, palavra-chave, pureza e cobertura da decisão
+```
+
+Consulta usada para o FOB (DuckDB sobre `data/raw/`):
+
+```sql
+SELECT SH4,
+       sum(CAST(VL_FOB AS BIGINT)) FILTER (WHERE fluxo = 'EXP') / 1e9 AS exp_bi,
+       sum(CAST(VL_FOB AS BIGINT)) FILTER (WHERE fluxo = 'IMP') / 1e9 AS imp_bi
+FROM (
+  SELECT 'EXP' AS fluxo, * FROM read_csv('data/raw/exportacoes/*.csv', delim=';', header=true, all_varchar=true)
+  UNION ALL
+  SELECT 'IMP', * FROM read_csv('data/raw/importacoes/*.csv', delim=';', header=true, all_varchar=true)
+)
+WHERE SH4 IN ('1201', '2304', '1507', '1005', '5201', '5202', '5203')  -- ou a lista de candidatos
+GROUP BY SH4
+ORDER BY exp_bi DESC;
+```
 
 ## Contratempo da credencial AWS
 

@@ -164,3 +164,24 @@ AWS_ACCESS_KEY_ID=minioadmin_local AWS_SECRET_ACCESS_KEY=minioadmin_local_123 \
 6. **Os números são validados contra a fonte.** As somas no PostgreSQL batem com as somas no DuckDB e com os totais de conferência oficiais.
 
 > **Semântica do município:** `CO_MUN` é o município do **domicílio fiscal da empresa** exportadora ou importadora. Não é onde a mercadoria foi produzida nem por onde embarcou.
+
+### Produtos analisados (SH4)
+
+O escopo é **o produto agrícola e o complexo soja (grão, farelo, óleo)**. Um SH4 só entra se **todos** os seus SH6 forem do produto. O SH4 misto, em que o produto divide o código com outras mercadorias, fica de fora para não superestimar valores, e nenhum NCM é atribuído sem evidência.
+
+| SH4 | Produto | Categoria |
+|---|---|---|
+| 1201 | soja | grão |
+| 2304 | soja | farelo |
+| 1507 | soja | óleo |
+| 1005 | milho | grão |
+| 5201 | algodão | pluma |
+| 5202 | algodão | desperdícios |
+| 5203 | algodão | cardado/penteado |
+
+Ficam de fora:
+
+- os SH4 mistos, como farinha de milho com outros cereais (1102), óleo de algodão com girassol (1512) e semente de algodão com outras oleaginosas (1207). Somam menos de 1% do valor dos incluídos;
+- os têxteis (capítulos 52 a 63), por serem produto industrializado.
+
+A busca dos candidatos, a lista de SH6 de cada SH4 e o FOB de cada exclusão estão em [docs/decisoes.md](docs/decisoes.md#seleção-dos-produtos-sh4). A configuração fica em `src/comex/produtos.py` e é verificada por `tests/test_produtos.py`. Para gerar de novo a evidência a partir da tabela oficial, rode `python -m comex.produtos`.

@@ -158,6 +158,70 @@ Une exportação e importação (coluna `fluxo`) com os nomes das dimensões, pa
 
 No Windows, `localhost` tenta o IPv6 (`::1`) primeiro. Como o container só publica a porta em `127.0.0.1`, cada conexão nova esperava cerca de 2 s antes de cair no IPv4: 2,07 s medidos, contra 0,02 s com `127.0.0.1`. O `.env.example` passou a usar `PG_HOST=127.0.0.1`.
 
+## Transformação no DuckDB
+
+`src/comex/transform.py` lê os CSV brutos **direto do lake** e deixa, numa conexão DuckDB em memória, as tabelas com o mesmo nome e as mesmas colunas do PostgreSQL (`dim_ncm`, `dim_municipios`, `dim_paises`, `fato_exportacoes`, `fato_importacoes`). A carga é a Fase 7. Para conferir sem gravar nada: `python -m comex.transform`.
+
+### Leitura do lake (httpfs)
+
+- **Acesso:** o DuckDB acessa `s3://natter-estagio/<nome>_comex/...` pela extensão httpfs, com um **secret temporário**: só em memória e nunca persistido.
+  - Endpoint e credenciais vêm de `config.s3_settings()`, então o mesmo código serve ao lake local e à AWS.
+- **Escopo:** o secret tem `SCOPE 's3://<bucket>/<prefixo>/'` e por isso não é usado para nenhum caminho fora do prefixo do projeto. Um teste confere isso offline, com `which_secret`, sem requisição ao lake.
+- **Sem vazar credenciais:** o comando `CREATE SECRET` contém a chave e nunca é logado. Se ele falhar, o erro é relançado **sem a mensagem original**, que poderia repetir o comando.
+- **Arquivos lidos:** são escolhidos pelo layout `<fluxo>/ano=AAAA/<SIGLA>_AAAA_MUN.csv`. Os anos disponíveis vêm do `glob()` do DuckDB, que funciona igual no lake e em disco.
+  - Um ano pedido que não está no lake é erro, nunca é pulado.
+
+### Filtro na leitura, sem staging completo
+
+O roteiro sugeria materializar tudo em `stg_exp`/`stg_imp`. São 1,9 GB de CSV, que em texto ocupariam vários GB de RAM numa máquina de 11,8 GB. Em vez disso, o filtro dos 7 SH4 é aplicado na própria leitura: o DuckDB processa os arquivos em streaming e só as **231.760 linhas** dos produtos (de 2010 a 2026) ficam em memória.
+
+### Limpeza e validações (antes da carga)
+
+- **Limpeza:** SH4 com `lpad(trim(...), 4, '0')`, UF com `upper(trim(...))` e casts para os tipos do banco.
+- **Agrupamento:** `GROUP BY` na chave natural, com contagem das linhas de origem.
+  - **Medido na base real:** 0 chaves duplicadas nos dois fluxos, então a soma do `GROUP BY` não mudou nenhum valor.
+- **Viram erro com exemplos, e não carga parcial:**
+  - linha cujo `CO_ANO` difere da partição `ano=` do arquivo;
+  - mês fora de 1–12;
+  - KG ou FOB negativo;
+  - município com duas UFs na mesma chave.
+  - São as mesmas regras dos CHECKs do PostgreSQL, só que com mensagem clara.
+
+### Tabelas auxiliares e o `NCM_SH.csv`
+
+- `UF_MUN.csv` e `PAIS.csv` são lidos com `encoding='latin-1'`, que o DuckDB suporta nativamente.
+- **`NCM_SH.csv`:** 3 linhas (SH6 441012, 870895 e 950300) têm aspas soltas na descrição do SH6 e derrubam o modo estrito. A leitura usa `strict_mode=false, quote='"', escape='"'`.
+  - Comparada célula a célula com a leitura validada do pandas, só **4 células** diferem, todas descrições de SH6.
+  - As colunas usadas (SH4, nome do SH4, SH2 e seção) saem idênticas, e um teste refaz essa comparação sobre o arquivo real.
+- **`dim_ncm`:** agrupada por SH4, com estas exigências:
+  - um único nome, SH2 e seção por SH4;
+  - SH4 com 4 dígitos;
+  - SH2 igual ao prefixo do SH4;
+  - os 7 SH4 de `produtos.py` presentes.
+
+### Órfãos (integridade referencial)
+
+Antes da carga, cada fato passa por `ANTI JOIN` com cada dimensão. Um código ausente **não descarta a linha**, porque isso perderia FOB. Ele vira um membro `NÃO IDENTIFICADO (cód. X)` da dimensão (no caso de município, com a UF vinda do fato), e a quantidade e o FOB afetado são logados.
+- **Medido na base real:** 0 órfãos, como na Fase 2. O caminho é coberto por teste com dados sintéticos.
+- **SH4 órfão é impossível:** os fatos são filtrados pelos SH4 conferidos. Se aparecer, é erro.
+
+### Desempenho no lake local
+
+| Situação | Tempo (2010–2026, os dois fluxos) |
+|---|---|
+| 24 threads (padrão), `localhost` | 216 a 315 s |
+| 4 threads, `127.0.0.1` | **55 s** |
+
+- **Threads:** com as 24 threads padrão, as conexões simultâneas ao MinIO, que fica atrás do proxy de portas do Docker Desktop, derrubam a vazão. Lendo 5 arquivos:
+  - 24 threads: 18,7 s;
+  - 8 threads: 3,0 s;
+  - 4 threads: 2,3 s;
+  - 2 threads: 3,6 s.
+  - Por isso o alvo local usa `SET threads = 4`; na AWS fica o padrão.
+- **Endpoint:** `localhost` em vez de `127.0.0.1` deixou a leitura de um ano 2,4 vezes mais lenta (5,0 s × 2,1 s). O `.env.example` passou a usar `LOCAL_S3_ENDPOINT=http://127.0.0.1:9000`, pelo mesmo motivo do `PG_HOST`.
+
+**Resultado conferido:** US$ 809,18 bi exportados e US$ 9,07 bi importados (2010–2026), os mesmos totais medidos direto dos arquivos brutos na seleção dos produtos. As dimensões ficaram com 1.274 SH4 (7 selecionados), 5.570 municípios e 281 países.
+
 ## Contratempo da credencial AWS
 
 ### O que aconteceu

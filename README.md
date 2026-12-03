@@ -80,7 +80,7 @@ python pipeline/00_preparar_lake.py  # espera o serviço e cria o bucket natter-
 ```
 
 - **Console web:** <http://localhost:9001>, com usuário e senha `LOCAL_S3_ACCESS_KEY`/`LOCAL_S3_SECRET_KEY`.
-- **API S3:** em `http://localhost:9000`. A AWS CLI também funciona com ela, passando `--endpoint-url` (exemplo na seção "Ingestão no lake").
+- **API S3:** em `http://127.0.0.1:9000` (use o IP, e não `localhost`: no Windows o `localhost` deixa cada conexão nova mais lenta). A AWS CLI também funciona com ela, passando `--endpoint-url` (exemplo na seção "Ingestão no lake").
 
 - **Exposição:** as duas portas ficam publicadas só em `127.0.0.1`.
 - **Imagem:** `cgr.dev/chainguard/minio`, porque o MinIO deixou de publicar imagem Docker gratuita.
@@ -154,7 +154,7 @@ s3://natter-estagio/<nome>_comex/
 
 ```bash
 AWS_ACCESS_KEY_ID=minioadmin_local AWS_SECRET_ACCESS_KEY=minioadmin_local_123 \
-  aws --endpoint-url http://localhost:9000 s3 ls s3://natter-estagio/<nome>_comex/ \
+  aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://natter-estagio/<nome>_comex/ \
   --recursive --human-readable --summarize
 ```
 
@@ -185,6 +185,24 @@ python -m comex.db
 ```
 
 O nome `dim_ncm` foi mantido por exigência do desafio, mas o grão é SH4. Os tipos, a chave natural como PK, a view e o limite do `create_all` estão explicados em [docs/decisoes.md](docs/decisoes.md#modelo-relacional-estrela).
+
+## Transformação (Etapa 03)
+
+O DuckDB lê os CSV brutos **direto do lake** (`s3://natter-estagio/<nome>_comex/`, via httpfs). Ele filtra os 7 SH4 de soja, milho e algodão já na leitura, trata e confere os dados, e deixa em memória as tabelas com os mesmos nomes e colunas do PostgreSQL, prontas para a carga.
+
+```bash
+python -m comex.transform                     # 2010 até o último ano do lake; não grava nada
+python -m comex.transform --anos 2024-2025 --fluxos exportacoes
+```
+
+- **Lê:** `exportacoes/ano=*/`, `importacoes/ano=*/` e `dados_mestres/` (`NCM_SH`, `UF_MUN` e `PAIS`, em latin-1).
+- **Produz:** `dim_ncm` (1.274 SH4, 7 selecionados), `dim_municipios`, `dim_paises`, `fato_exportacoes` e `fato_importacoes`.
+- **Confere antes da carga:** ano igual à partição, mês de 1 a 12, KG e FOB não negativos, uma UF por município e um nome por SH4. Qualquer problema vira erro com exemplos.
+- **Órfãos:** código sem dimensão vira o membro `NÃO IDENTIFICADO (cód. X)`, e o FOB não se perde. Na base real há 0 órfãos e 0 chaves duplicadas.
+- **Credencial:** a do lake vai para um secret temporário do DuckDB, restrito ao prefixo do projeto e nunca logado.
+- **Resultado (2010–2026):** US$ 809,18 bi exportados e US$ 9,07 bi importados, em cerca de 1 min no lake local.
+
+Detalhes, medições e a leitura do `NCM_SH.csv`, que tem 3 linhas com aspas soltas: [docs/decisoes.md](docs/decisoes.md#transformação-no-duckdb).
 
 ## Decisões (princípios)
 

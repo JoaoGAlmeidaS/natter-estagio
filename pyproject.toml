@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "natter-comex"
+version = "0.1.0"
+description = "Comex Stat (MDIC) -> S3 -> DuckDB -> PostgreSQL -> Streamlit: soja, milho e algodão por município"
+readme = "README.md"
+requires-python = ">=3.11"
+# As dependências ficam em requirements.txt (que também instala este pacote com "-e .").
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.ruff.format]
+# Os trechos de código em docs/ são ilustrativos: não reformatar.
+exclude = ["docs/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

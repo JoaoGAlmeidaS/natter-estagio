@@ -1,0 +1,24 @@
+# PostgreSQL local do projeto. Lê as variáveis PG_* do arquivo .env da raiz.
+#   Subir:   docker compose up -d
+#   Status:  docker compose ps        (deve aparecer "healthy")
+#   psql:    docker compose exec postgres psql -U comex -d comex
+services:
+  postgres:
+    image: postgres:16
+    container_name: comex_postgres
+    environment:
+      POSTGRES_DB: ${PG_DB:?defina PG_DB no .env}
+      POSTGRES_USER: ${PG_USER:?defina PG_USER no .env}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?defina PG_PASSWORD no .env}
+    ports:
+      # Publicado só no localhost: o banco não fica exposto na rede local
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+volumes:
+  pgdata:

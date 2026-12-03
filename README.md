@@ -36,6 +36,7 @@ docker compose up -d                 # PostgreSQL + lake local (MinIO)
 docker compose ps                    # postgres "healthy" e lake "Up"
 python -m comex.config               # confere o .env sem mostrar segredos
 python pipeline/00_preparar_lake.py  # espera o lake e cria o bucket local
+python -m comex.db                    # cria as tabelas no PostgreSQL (idempotente)
 ```
 
 **Linux/macOS (bash)**
@@ -47,6 +48,7 @@ cp .env.example .env
 docker compose up -d && docker compose ps
 python -m comex.config
 python pipeline/00_preparar_lake.py
+python -m comex.db
 ```
 
 ### Variáveis do `.env`
@@ -63,6 +65,8 @@ python pipeline/00_preparar_lake.py
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PASSWORD` | PostgreSQL local do `docker-compose.yml` |
 
 **Porta 5432 ocupada** (por exemplo, por um PostgreSQL instalado na máquina): use `PG_PORT=5433` no `.env` e rode `docker compose up -d` de novo.
+
+**`PG_HOST=127.0.0.1`, e não `localhost`:** no Windows, `localhost` tenta o IPv6 primeiro, e cada conexão nova ao container espera cerca de 2 s. Se o terminal do VS Code carregou o `.env` antigo, abra um terminal novo depois de mudar.
 
 ## Lake: local ou AWS (`LAKE_TARGET`)
 
@@ -153,6 +157,34 @@ AWS_ACCESS_KEY_ID=minioadmin_local AWS_SECRET_ACCESS_KEY=minioadmin_local_123 \
   aws --endpoint-url http://localhost:9000 s3 ls s3://natter-estagio/<nome>_comex/ \
   --recursive --human-readable --summarize
 ```
+
+## Modelo relacional (Etapa 03)
+
+Esquema em estrela no PostgreSQL, definido com SQLAlchemy em `src/comex/db/models.py`:
+
+```
+dim_ncm (co_sh4)        ◄──┐
+dim_paises (co_pais)    ◄──┼── fato_exportacoes / fato_importacoes
+dim_municipios (co_mun) ◄──┘   PK (ano, mes, co_sh4, co_pais, co_mun)
+etl_execucoes (log)            vw_comercio = fatos + nomes das dimensões
+```
+
+| Tabela | Grão / chave | Destaques |
+|---|---|---|
+| `dim_ncm` | SH4 (`co_sh4 CHAR(4)`) | Todos os 1.274 SH4. `produto`, `categoria` e `selecionado` marcam os 7 escolhidos (CHECK de coerência) |
+| `dim_municipios` | `co_mun` (código do Comex Stat) | Inclui ND (`9999999`) e EX (`9300000`) |
+| `dim_paises` | `co_pais` | `co_pais_isoa3` para o mapa (`ZZZ` nos códigos especiais) |
+| `fato_exportacoes`, `fato_importacoes` | ano, mês, SH4, país, município | FKs para as 3 dimensões; CHECKs de ano, mês, `kg_liquido >= 0` e `vl_fob >= 0`; índices `(co_sh4, ano)`, `(co_mun)` e `(co_pais)` |
+| `etl_execucoes` | `id` | Status, anos, origem (lake local ou AWS) e linhas de cada carga |
+
+Criar ou conferir o esquema (idempotente: na segunda vez, tudo aparece como "já existia"):
+
+```bash
+docker compose up -d postgres
+python -m comex.db
+```
+
+O nome `dim_ncm` foi mantido por exigência do desafio, mas o grão é SH4. Os tipos, a chave natural como PK, a view e o limite do `create_all` estão explicados em [docs/decisoes.md](docs/decisoes.md#modelo-relacional-estrela).
 
 ## Decisões (princípios)
 

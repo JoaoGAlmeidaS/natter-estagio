@@ -1,6 +1,6 @@
 # Decisões do projeto
 
-Registro das decisões que não dá para deduzir só lendo o código. As seções de modelo relacional, reexecução e validação entram nas próximas fases. As fontes e o layout dos dados estão em [fontes.md](fontes.md).
+Registro das decisões que não dá para deduzir só lendo o código. As seções de reexecução e validação entram nas próximas fases. As fontes e o layout dos dados estão em [fontes.md](fontes.md).
 
 ## Seleção dos produtos (SH4)
 
@@ -92,6 +92,71 @@ WHERE SH4 IN ('1201', '2304', '1507', '1005', '5201', '5202', '5203')  -- ou a l
 GROUP BY SH4
 ORDER BY exp_bi DESC;
 ```
+
+## Modelo relacional (estrela)
+
+```
+dim_ncm (co_sh4)        ◄──┐
+dim_paises (co_pais)    ◄──┼── fato_exportacoes / fato_importacoes
+dim_municipios (co_mun) ◄──┘   PK (ano, mes, co_sh4, co_pais, co_mun)
+etl_execucoes (log)            vw_comercio = fatos + nomes das dimensões
+```
+
+O esquema é criado pelo SQLAlchemy (`src/comex/db/models.py`) com `python -m comex.db`, e todas as constraints têm nome previsível (`pk_`, `fk_`, `ck_`, `ix_` + tabela).
+
+### Grão e chaves
+
+- **Fatos:** uma linha por ano, mês, SH4, país e município, exatamente o grão da fonte.
+  - A PK é a chave natural, porque a Fase 2 mediu 0 duplicatas nos dois fluxos de 2010 a 2026 ([fontes.md](fontes.md), seção 4).
+  - `sg_uf_mun` fica fora da PK porque nunca varia para o mesmo `co_mun`. Ela é mantida no fato por vir na fonte.
+  - Exportação e importação têm a mesma estrutura, definida uma vez só (`_FatoMixin`). Um teste garante que as duas tabelas continuem idênticas.
+- **`dim_ncm` tem grão SH4.** O nome foi mantido por exigência do desafio, mas a base municipal não tem NCM, e nenhuma operação recebe um NCM.
+  - A dimensão recebe **todos** os 1.274 SH4 do `NCM_SH.csv`, não só os 7 escolhidos. Com isso ela fica completa, e a escolha da Fase 4 vira atributo (`produto`, `categoria`, `selecionado`) em vez de filtro escondido.
+  - Os CHECKs impedem incoerência:
+    - `selecionado = (produto IS NOT NULL)`;
+    - produto e categoria são preenchidos juntos;
+    - `produto` aceita só os valores de `comex.produtos.PRODUTOS`.
+- **`dim_municipios` inclui ND (`9999999`) e EX (`9300000`)**, que vêm no próprio `UF_MUN.csv`. Eles são membros normais da dimensão, então o FOB "não declarado" não se perde nos JOINs.
+
+### Tipos
+
+| Coluna | Tipo | Por quê |
+|---|---|---|
+| `co_sh4` | `CHAR(4)` | O código é a identidade do produto, tem zero à esquerda (`0201`) e casa com as chaves de `produtos.py`. |
+| `co_pais`, `co_mun` | `INTEGER` | Seguem o roteiro. São sempre numéricos, de tamanho fixo (3 e 7 dígitos, medido), não são exibidos como código, e os dois lados do JOIN são inteiros. O formato da fonte volta com `lpad(co_pais::text, 3, '0')`. Os CHECKs limitam as faixas: `co_mun` entre 1000000 e 9999999, `co_pais` entre 0 e 999. |
+| `kg_liquido`, `vl_fob` | `BIGINT` | A fonte só tem inteiros (medido na Fase 2), e a soma de anos passa do limite de `INTEGER`. |
+| `ano`, `mes` | `SMALLINT` | Com `CHECK ano >= 1997` (primeiro ano do Comex Stat) e `CHECK mes BETWEEN 1 AND 12`. |
+
+**`CHECK (vl_fob >= 0)`:** a fonte tem uma única linha com `VL_FOB = -1` (importação, 2026, SH4 8308). Esse SH4 não é selecionado, então a linha não chega aos fatos e o CHECK vale. A reconciliação com os totais oficiais (Fase 8) usa a base sem filtro e precisa considerar esse -1.
+
+Os dados reais das tabelas mestres foram conferidos contra os CHECKs das dimensões antes da carga:
+- SH4 com 4 dígitos e SH2 sempre igual ao prefixo do SH4;
+- municípios com 7 dígitos;
+- UF com 2 letras maiúsculas;
+- países entre 0 e 999.
+
+### View `vw_comercio`
+
+Une exportação e importação (coluna `fluxo`) com os nomes das dimensões, para o Streamlit.
+
+- **Sem multiplicar valores:** todos os JOINs usam a PK da dimensão (relação 1:N).
+- **Sem perder linhas:** a Fase 6 garante que não há órfãos, inserindo um membro "NÃO IDENTIFICADO" quando preciso, e a FK impede que eles apareçam depois.
+- **Colunas explícitas, e não `f.*`:** com `f.*` a lista de colunas fica congelada no momento da criação, e o `CREATE OR REPLACE VIEW` do PostgreSQL não consegue remover colunas.
+
+### Recriação do esquema
+
+`criar_schema()` roda numa única transação, já que o DDL do PostgreSQL é transacional:
+
+1. `create_all` cria só o que falta;
+2. a view é recriada com `CREATE OR REPLACE`.
+
+**Limite do `create_all`:** ele não altera tabelas que já existem. Por isso, antes de tudo, as colunas de cada tabela existente são comparadas com as do modelo. Se divergirem, a execução para com `SchemaDivergente` e nada é criado, em vez de seguir com um esquema antigo sem avisar.
+
+**`etl_execucoes`:** além das colunas do roteiro, tem `origem` (alvo e URI do lake lido). Depois da Fase 11, essa coluna mostra se cada carga veio do lake local ou do S3 da Natter.
+
+### Conexão: `127.0.0.1`, e não `localhost`
+
+No Windows, `localhost` tenta o IPv6 (`::1`) primeiro. Como o container só publica a porta em `127.0.0.1`, cada conexão nova esperava cerca de 2 s antes de cair no IPv4: 2,07 s medidos, contra 0,02 s com `127.0.0.1`. O `.env.example` passou a usar `PG_HOST=127.0.0.1`.
 
 ## Contratempo da credencial AWS
 

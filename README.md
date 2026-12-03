@@ -38,6 +38,7 @@ python -m comex.config               # confere o .env sem mostrar segredos
 python pipeline/00_preparar_lake.py  # espera o lake e cria o bucket local
 python -m comex.db                    # cria as tabelas no PostgreSQL (idempotente)
 python pipeline/run_all.py           # baixa, envia ao lake, carrega e valida
+streamlit run app/streamlit_app.py   # painel em http://localhost:8501
 ```
 
 **Linux/macOS (bash)**
@@ -51,6 +52,7 @@ python -m comex.config
 python pipeline/00_preparar_lake.py
 python -m comex.db
 python pipeline/run_all.py
+streamlit run app/streamlit_app.py
 ```
 
 ### Variáveis do `.env`
@@ -241,7 +243,7 @@ Detalhes da implementação:
 - a segunda carga deu 0 inserções e 0 atualizações nas dimensões, e cada ano foi apagado e regravado com as mesmas linhas;
 - o md5 de todas as tabelas ficou idêntico antes e depois.
 
-## Validação (Etapa 04)
+## Validação
 
 ```bash
 python pipeline/04_validar.py                  # todas as checagens, menos a API (~1 min: lê o lake)
@@ -275,7 +277,57 @@ python pipeline/run_all.py --anos 2025-2026           # só esses anos, em todas
 python pipeline/run_all.py --desde 03 --conferir-api  # lake já pronto: recarrega e valida
 ```
 
-Roda as quatro etapas em sequência, mostra o tempo de cada uma e **para na primeira que falhar**, com o código de saída dela. `--anos` e `--fluxos` são repassados às etapas que os aceitam. Todas as etapas são idempotentes, então rodar de novo é seguro.
+Roda os quatro scripts (01 a 04) em sequência, mostra o tempo de cada um e **para no primeiro que falhar**, com o código de saída dele. `--anos` e `--fluxos` são repassados aos scripts que os aceitam. Todos são idempotentes, então rodar de novo é seguro.
+
+## Painel (Etapa 04)
+
+```bash
+streamlit run app/streamlit_app.py     # abre em http://localhost:8501
+```
+
+O painel lê só o PostgreSQL, com as variáveis `PG_*` do `.env`; não precisa do lake nem de credencial AWS. Se o banco estiver fora do ar, sem tabelas ou vazio, ele mostra o comando que resolve (`docker compose up -d postgres` ou `python pipeline/run_all.py`), sem erro.
+
+- **Filtros**, na barra lateral, valem para a página inteira:
+  - fluxo (exportação, importação ou ambos);
+  - produto → categoria;
+  - anos e meses;
+  - UF → município;
+  - botão "Limpar filtros".
+- **KPIs:** valor FOB, peso líquido, preço médio (US$/t), número de países e de municípios.
+  - A variação é contra o **período anterior equivalente**: os mesmos meses, N anos antes (N = anos selecionados).
+  - Se a seleção inclui o ano parcial, a comparação para no mesmo mês: 2026 até outubro × 2025 até outubro.
+  - Com "Ambos", há uma linha por fluxo, porque somar exportação e importação não tem significado.
+
+| Aba | Conteúdo |
+|---|---|
+| Evolução | FOB e peso por ano (uma linha por produto, ou por fluxo com "Ambos") e sazonalidade ano × mês |
+| Países | 10 maiores destinos (ou origens) e mapa do FOB por país, em escala logarítmica |
+| Municípios | 15 maiores municípios e ranking por UF |
+| Exportação × Importação | Os dois fluxos por ano e o saldo por produto. Esta aba ignora o filtro de fluxo |
+| Dados | Tabela anual, anual por município ou mensal detalhada, com download em CSV (`;` e vírgula decimal, abre direto no Excel) |
+
+- **Tabelas:** cada gráfico tem "Ver tabela" com os mesmos números.
+- **Tema claro/escuro:** a chave "Tema escuro", no topo da barra lateral, troca a página e os gráficos.
+  - A escolha fica na URL (`?tema_escuro=true`), então sobrevive a recarregar a página e vai junto num link.
+  - "Limpar filtros" não mexe no tema.
+  - No escuro, os gráficos usam uma paleta própria, validada para esse fundo, e não o claro invertido.
+- **Notas na tela:**
+  - município = domicílio fiscal;
+  - UF **ND** (não declarada) e **EX** (exterior);
+  - ano parcial.
+- **Rodapé:** a fonte, a última carga registrada em `etl_execucoes` e os 7 SH4.
+- **Desempenho:** toda agregação roda no PostgreSQL, que devolve só o resultado. Cada consulta fica 10 min em cache, então uma carga nova aparece em até 10 min ou ao reiniciar o app.
+- **Rede e privacidade** (`.streamlit/config.toml`):
+  - sem telemetria (`gatherUsageStats = false`);
+  - o servidor escuta só em `localhost`; para mostrar na rede, use `--server.address 0.0.0.0`;
+  - o menu de desenvolvedor fica escondido.
+- **Números conferidos:** sem filtro, US$ 809,2 bi exportados e US$ 9,1 bi importados. Exportação de soja em grão em 2023: US$ 53.244.619.427 e 101.869.890.463 kg. São os mesmos da validação.
+
+Testes:
+- `tests/test_consultas.py`: o SQL do painel, contra o PostgreSQL num schema temporário;
+- `tests/test_app.py`: o app inteiro via `AppTest` (filtros, KPIs, abas, banco vazio e fora do ar).
+
+Decisões em [docs/decisoes.md](docs/decisoes.md#painel-streamlit).
 
 ## Decisões (princípios)
 

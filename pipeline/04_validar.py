@@ -1,4 +1,4 @@
-"""Etapa 04: checagens de qualidade e reconciliação do banco (OK/FALHA; código 1 se falhar).
+"""Validação: checagens de qualidade e reconciliação do banco (OK/FALHA; código 1 se falhar).
 
     python pipeline/04_validar.py                  # tudo, menos a API (lê o lake: ~1 min)
     python pipeline/04_validar.py --conferir-api   # + 1 número contra a API pública do MDIC

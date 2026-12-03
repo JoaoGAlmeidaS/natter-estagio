@@ -1,0 +1,20 @@
+# Configuração do app (versionada; segredos nunca vão aqui: .streamlit/secrets.toml é ignorado).
+
+[browser]
+# Sem telemetria: o Streamlit não envia estatísticas de uso para fora da máquina.
+gatherUsageStats = false
+
+[server]
+# Só nesta máquina (como o PostgreSQL, preso em 127.0.0.1). Sem isso o Streamlit escuta em todas as
+# interfaces e ainda consulta um serviço externo para descobrir o IP público. Para mostrar na rede:
+#   streamlit run app/streamlit_app.py --server.address 0.0.0.0
+address = "localhost"
+
+[client]
+# Esconde do cabeçalho as opções de desenvolvedor (Deploy, Rerun etc.): o painel é para leitura.
+toolbarMode = "viewer"
+
+[theme]
+# Tema inicial. A chave "Tema escuro" da barra lateral troca para "dark" (e os gráficos trocam de
+# paleta junto: cada tema tem cores validadas para daltonismo e contraste sobre o próprio fundo).
+base = "light"

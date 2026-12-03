@@ -44,6 +44,13 @@ EXP_2023 = [
     ("2023", "04", "2304", "160", "MT", "1234567", "20", "8"),  # município órfão
 ]
 IMP_2023 = [("2023", "05", "1507", "249", "SP", "3550308", "50", "30")]
+# Painel (test_consultas e test_app): dois anos e um país de código especial (ISO "ZZZ").
+EXP_PAINEL = [
+    ("2022", "07", "1201", "160", "MT", "5107925", "2000", "900"),
+    *EXP_2023,
+    ("2023", "06", "1201", "000", "MT", "5107925", "10", "3"),
+]
+IMP_PAINEL = [("2022", "08", "1507", "249", "SP", "3550308", "40", "25"), *IMP_2023]
 
 
 def csv(caminho, cabecalho, linhas, *, encoding="utf-8", extra=()):

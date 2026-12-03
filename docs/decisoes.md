@@ -307,6 +307,112 @@ Em vez de copiar um número do site à mão, o `04_validar.py --conferir-api` co
 
 O mesmo número pode ser conferido no site [comexstat.mdic.gov.br](https://comexstat.mdic.gov.br): Exportação, municípios, 2023, SH4 1201.
 
+## Painel Streamlit
+
+`app/streamlit_app.py` cuida da tela e do cache. Todo o SQL fica em `src/comex/consultas.py`, que não importa o Streamlit e é testado sozinho contra o PostgreSQL; os gráficos ficam em `src/comex/graficos.py`.
+
+### Consultas: agregação no banco e parâmetros vinculados
+
+- **Só o resultado sai do banco.** Cada consulta agrega na `vw_comercio` (somas com `::bigint`, porque `sum(bigint)` vira `numeric`) e devolve dezenas de linhas, nunca os 230 mil fatos.
+- **Nenhum valor de filtro entra no texto do SQL.**
+  - Cada filtro vira `coluna = ANY(:parametro)`, com a coluna tirada de um dicionário fixo.
+  - O nível da aba Dados também vem de uma lista fixa; um nível fora dela dá `KeyError`.
+  - O teste com `"soja'; DROP TABLE dim_ncm;--"` como produto só devolve vazio, e as tabelas continuam lá.
+- **Cache de 10 min** (`st.cache_data(ttl=600)`), chaveado pelo nome da consulta e pelos filtros (`Filtros` é uma dataclass congelada).
+  - Uma carga nova aparece em até 10 min, ou ao reiniciar o app.
+  - O engine fica em `st.cache_resource`, com `pool_pre_ping` e `connect_timeout` de 5 s.
+
+### Período anterior equivalente
+
+A variação dos KPIs compara a seleção com os **mesmos meses, N anos antes**, sendo N o número de anos selecionados. Exemplo: 2023–2025 contra 2020–2022.
+
+- **Ano parcial:** se a seleção termina no último ano carregado e ele é parcial, a comparação também para no último mês publicado. Assim, 2026 (jan–out) é comparado com 2025 (jan–out), e não com 2025 inteiro, o que daria uma queda falsa.
+- **Sem comparação:** se o período anterior começaria antes do primeiro ano carregado, ou não tem dados, o KPI aparece sem variação e a legenda explica o motivo.
+- **Contagens:** o número de países e de municípios mostra a diferença absoluta (`+64`), não percentual.
+
+### "Ambos" não soma fluxos
+
+Com "Ambos", os KPIs aparecem em duas linhas, uma por fluxo, e cada gráfico de ranking, mapa ou sazonalidade aparece duas vezes, lado a lado. Somar exportação e importação daria um "comércio total" sem uso para a pergunta do desafio.
+
+A aba Exportação × Importação é a exceção: ela sempre mostra os dois fluxos e ignora esse filtro, porque o assunto dela é a comparação.
+
+### Códigos especiais na tela
+
+- **UF ND e EX:** os fatos têm 27 UFs mais **ND** (não declarada, 10 linhas) e **EX** (exterior, 4 linhas). Elas aparecem no filtro e no ranking com rótulo por extenso, no fim da lista.
+- **País ZZZ:** "Provisão de Navios e Aeronaves" tem ISO `ZZZ` e FOB praticamente zero. Ele entra nos KPIs e nas tabelas, mas fica fora do mapa, que não tem onde desenhá-lo.
+- **Brasil como destino ou origem:** o país 105 (Brasil) aparece na fonte em 65 linhas de exportação (US$ 8 mil no total) e 14 de importação (US$ 5 mi). Os valores são irrisórios e ficam como vieram.
+- **Nome do município:** o painel usa `no_mun_min` da dimensão ("Paranaguá (PR)"), com acentos, em vez do `NO_MUN` em caixa alta ("PARANAGUA"). A `vw_comercio` e a aba Dados continuam com o nome da fonte.
+
+### Gráficos e cores
+
+As cores foram escolhidas por função e validadas com um script de contraste e daltonismo (protanopia, deuteranopia, tritanopia) sobre o fundo de cada tema: branco no claro, `#171614` no escuro (o fundo do tema escuro do Streamlit 1.68).
+
+| Função | Claro | Escuro | Resultado |
+|---|---|---|---|
+| Produto | soja `#257de0`, milho `#f47230`, algodão `#00b894` | `#338ced`, `#e76624`, `#00a888` | todos os pares distinguíveis em daltonismo (ΔE mínimo 12,6 no claro e 12,8 no escuro, alvo ≥ 8) |
+| Fluxo | exportação `#6a4ce2`, importação `#ec4647` | `#9887ef`, `#eb6263` | ΔE ≥ 20 em daltonismo; contraste ≥ 3:1 nos dois temas |
+| Intensidade (heatmap e mapa) | uma só matiz, azul claro → escuro | a mesma matiz, escuro → claro | o valor baixo se funde com o fundo; sem arco-íris |
+
+- **Contraste baixo compensado:** laranja e verde-água ficam abaixo de 3:1 contra o branco. Por isso as linhas levam o nome da série na ponta, e todo gráfico tem "Ver tabela" com os mesmos números.
+- **A cor segue a entidade:** a soja é azul em qualquer filtro, e tirar o milho não repinta o algodão.
+- **Saldo:** usa a cor do fluxo que domina (superávit violeta, déficit vermelho).
+- **Um eixo por gráfico:** FOB e peso ficam em gráficos separados, nunca em dois eixos.
+- **Mapa em escala logarítmica:** a China (US$ 400 bi em 2010–2026) compra cerca de 10 vezes o segundo destino. Numa escala linear, o resto do mundo ficaria todo no tom mais claro. O valor exato aparece no tooltip e na tabela.
+- **KPIs com a unidade no rótulo:** "Valor FOB (US$)" e o valor "809,2 bi", com uma casa decimal só abaixo de 1.000 ("2.014 mi"). Com a unidade no valor, "US$ 809,18 bi" era cortado nas cinco colunas.
+- **Tema escuro selecionado, não invertido:** cada cor do escuro é o passo da mesma matiz escolhido para o fundo escuro. O claro e o escuro têm as mesmas entidades, com tons diferentes.
+  - **No escuro, todas as cores passam com contraste ≥ 3:1.** O passo mais baixo da rampa tem 2,1:1 contra o fundo, acima do mínimo de 2:1.
+  - **Ressalva:** na tritanopia, que é rara, verde-água × laranja fica com ΔE 3,9. O validador trata isso só como informação, e a compensação é a mesma do claro: rótulo direto e tabela.
+  - **Fundo, texto e terra do mapa** são os do próprio tema do Streamlit (`#171614`, `#edebe8`, `#2d2b27`), para o gráfico não virar uma caixa de outro tom.
+
+A conferência visual foi feita com capturas de tela do app rodando. Ela mostrou dois problemas que os testes não pegam, ambos corrigidos:
+- os números dos eixos saíam cortados, porque o tema do Streamlit não liga o `automargin` do Plotly;
+- dois rótulos de série se sobrepunham quando as linhas terminavam perto uma da outra. Agora eles são afastados.
+
+### Troca de tema claro/escuro
+
+A chave "Tema escuro" fica no topo da barra lateral e aparece até com o banco fora do ar.
+
+**O mecanismo:**
+- O Streamlit não tem API pública para trocar o tema pelo código. O `st.set_option` público só aceita opções `client.*`.
+- O que existe, lido no pacote instalado: o servidor manda o tema da configuração ao navegador no início de **todo** rerun, e o navegador aplica quando ele muda.
+- Então a chave muda `theme.base` com `streamlit.config.set_option` e pede um rerun, que já sai com o tema novo.
+- Os gráficos recebem o `Tema` correspondente de `graficos.TEMAS`.
+
+**A escolha fica na URL:** `st.toggle(..., bind="query-params")` grava `?tema_escuro=true`. Recarregar a página ou abrir um link com o parâmetro já começa no escuro.
+
+**Limitações, aceitas e cobertas por teste:**
+- **API interna:** `streamlit.config.set_option` pode mudar numa atualização do Streamlit. `tests/test_app.py` liga e desliga a chave e confere `theme.base` e as cores dos gráficos, então uma quebra aparece nos testes.
+- **Efeito global no processo:** a configuração vale para o servidor inteiro. Com duas abas abertas em temas diferentes, cada uma reaplica o próprio tema na sua próxima interação. Com o painel só em `localhost`, para um usuário, isso é aceitável.
+
+**Alternativas descartadas:**
+- CSS injetado: frágil, e não alcança popovers nem menus;
+- `?embed_options=dark_theme`: exige recarregar a página e perde os filtros;
+- o menu nativo ⋮ → Settings: não é um botão no app e não muda os gráficos.
+
+**Hover da chave:** com o ponteiro em cima, o Streamlit 1.68 clareia a trilha da chave desligada. Ela passa de 20% do texto do tema para um cinza mais claro e mais transparente.
+- **O ajuste:** um CSS curto faz a trilha escurecer um pouco (30%), como se espera de um hover. Ligada, a trilha fica na cor de destaque e não muda.
+- **Por que aqui o CSS é aceitável:** diferente do tema inteiro, ele alcança um único elemento, pela classe `st-key-tema_escuro` que o Streamlit põe nos widgets com `key`.
+- **Se uma versão nova mudar a estrutura da chave,** o pior caso é o hover voltar ao padrão do Streamlit.
+
+### Rede e telemetria
+
+- `gatherUsageStats = false`: o Streamlit não envia estatísticas de uso.
+- `server.address = "localhost"`: sem isso, o servidor escuta em todas as interfaces, fica acessível na rede local e consulta um serviço externo para descobrir o IP público. Para mostrar o painel a outra máquina: `--server.address 0.0.0.0`.
+- `toolbarMode = "viewer"`: esconde do cabeçalho "Deploy" e as opções de desenvolvedor.
+
+### Estados do banco
+
+Antes de qualquer consulta, `estado_do_banco` classifica o banco e o app mostra uma mensagem com o comando certo, sem traceback:
+
+| Estado | Como é detectado | Mensagem |
+|---|---|---|
+| `sem_conexao` | erro do SQLAlchemy ao conectar (URL mascarada na mensagem) | `docker compose up -d postgres` |
+| `sem_schema` | `to_regclass('vw_comercio')` nulo | `python pipeline/run_all.py` |
+| `vazio` | a view existe, mas não tem linhas | `python pipeline/run_all.py` |
+| `ok` | — | painel |
+
+Se o banco cair no meio do uso, o erro do SQLAlchemy vira uma mensagem amigável. Com o `.env` incompleto, o app lista **os nomes** das variáveis que faltam, nunca valores.
+
 ## Contratempo da credencial AWS
 
 ### O que aconteceu

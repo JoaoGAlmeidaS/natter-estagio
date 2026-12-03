@@ -6,4 +6,6 @@ data/
 *.duckdb.wal
 .streamlit/secrets.toml
 .ipynb_checkpoints/
-docs/
+*.egg-info/
+docs/ROTEIRO.md
+CLAUDE.md

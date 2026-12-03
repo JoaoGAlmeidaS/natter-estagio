@@ -5,12 +5,18 @@ precedência) e expõe as constantes usadas pelo pipeline e pelo app::
 
     from comex import config
     config.S3_PREFIX            # grupo "s3" validado no primeiro acesso
+    config.s3_settings()        # endpoint e credenciais do lake escolhido por LAKE_TARGET
     config.PG_URL               # sqlalchemy.URL; str() mascara a senha
     config.validar("s3", "pg")  # no início de um script: confere tudo de uma vez
 
 As variáveis são validadas por grupo ("s3", "anos", "pg") e só quando o grupo é
 usado: o app Streamlit, que só fala com o PostgreSQL, não exige credenciais AWS.
 Cada grupo reporta todos os problemas numa única mensagem.
+
+O lake tem dois alvos com o mesmo bucket, prefixo e layout, escolhidos por
+``LAKE_TARGET``: ``local`` (MinIO do docker-compose, variáveis ``LOCAL_S3_*``) ou
+``natter`` (AWS real, variáveis ``AWS_*``). ``s3_settings()`` é o único ponto de
+troca: boto3 e DuckDB recebem as credenciais dali, nunca direto do ambiente.
 
 Diagnóstico sem expor segredos: ``python -m comex.config``.
 """
@@ -23,6 +29,7 @@ from datetime import date
 from functools import cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
@@ -38,6 +45,8 @@ MANIFEST_DIR = DATA_DIR / "manifest"
 ANO_MINIMO_FONTE = 1997  # primeiro ano publicado no Comex Stat
 ANO_INICIAL_PADRAO = 2010
 SUFIXO_PREFIXO = "_comex"
+ALVOS_LAKE = ("local", "natter")
+TAMANHO_MINIMO_SEGREDO_MINIO = 8  # o MinIO recusa MINIO_ROOT_PASSWORD menor
 # Valores de exemplo do .env.example: contam como "não preenchido".
 _PLACEHOLDERS = frozenset({"coloque_aqui", "seunome_comex"})
 
@@ -55,7 +64,31 @@ class ConfigError(RuntimeError):
 class ConfigS3:
     bucket: str
     prefixo: str
-    regiao: str
+    alvo: str  # "local" ou "natter"
+
+
+@dataclass(frozen=True, repr=False)
+class S3Settings:
+    """Endpoint e credenciais do lake. O ``repr`` nunca mostra chaves nem token."""
+
+    alvo: str
+    endpoint_url: str | None  # None = endpoint padrão da AWS
+    access_key: str
+    secret_key: str
+    session_token: str | None
+    region: str
+
+    @property
+    def is_local(self) -> bool:
+        return self.alvo == "local"
+
+    def __repr__(self) -> str:
+        token = "****" if self.session_token else None
+        return (
+            f"S3Settings(alvo={self.alvo!r}, endpoint_url={self.endpoint_url!r}, "
+            f"access_key='****', secret_key='****', session_token={token!r}, "
+            f"region={self.region!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -93,16 +126,83 @@ def _inteiro(
         return None
 
 
+def _alvo_do_ambiente(erros: list[str]) -> str:
+    alvo = os.getenv("LAKE_TARGET", "").strip().lower()
+    opcoes = " ou ".join(ALVOS_LAKE)
+    if not alvo:
+        erros.append(f"LAKE_TARGET não está definida (use {opcoes})")
+    elif alvo not in ALVOS_LAKE:
+        erros.append(f"LAKE_TARGET={alvo!r} inválido (use {opcoes})")
+    return alvo
+
+
+def _settings_local(erros: list[str]) -> S3Settings:
+    endpoint = _obrigatoria("LOCAL_S3_ENDPOINT", erros).rstrip("/")
+    chave = _obrigatoria("LOCAL_S3_ACCESS_KEY", erros)
+    segredo = _obrigatoria("LOCAL_S3_SECRET_KEY", erros)
+    regiao = _obrigatoria("LOCAL_S3_REGION", erros)
+
+    if endpoint:
+        try:
+            partes = urlsplit(endpoint)
+            _ = partes.port  # levanta ValueError se a porta não for numérica
+        except ValueError:
+            partes = None
+        if partes is None or partes.scheme not in ("http", "https") or not partes.hostname:
+            erros.append(f"LOCAL_S3_ENDPOINT={endpoint!r} deve ser uma URL http(s)://host[:porta]")
+        elif partes.path or partes.query:
+            erros.append(f"LOCAL_S3_ENDPOINT={endpoint!r} não pode ter caminho, só host e porta")
+        elif partes.hostname.lower().endswith("amazonaws.com"):
+            # Trava: o alvo "local" cria bucket; ele nunca pode apontar para a AWS real.
+            erros.append(
+                "LOCAL_S3_ENDPOINT aponta para a AWS; o alvo local deve ser o lake da máquina "
+                "(para a AWS use LAKE_TARGET=natter)"
+            )
+    if chave and len(chave) < 3:
+        erros.append("LOCAL_S3_ACCESS_KEY deve ter pelo menos 3 caracteres (exigência do MinIO)")
+    if segredo and len(segredo) < TAMANHO_MINIMO_SEGREDO_MINIO:
+        erros.append(
+            f"LOCAL_S3_SECRET_KEY deve ter pelo menos {TAMANHO_MINIMO_SEGREDO_MINIO} caracteres "
+            "(exigência do MinIO)"
+        )
+    return S3Settings("local", endpoint, chave, segredo, None, regiao)
+
+
+def _settings_natter(erros: list[str]) -> S3Settings:
+    chave = _obrigatoria("AWS_ACCESS_KEY_ID", erros)
+    segredo = _obrigatoria("AWS_SECRET_ACCESS_KEY", erros)
+    regiao = _obrigatoria("AWS_DEFAULT_REGION", erros)
+    token = os.getenv("AWS_SESSION_TOKEN", "").strip() or None
+    if chave.startswith("ASIA") and not token:
+        erros.append("AWS_ACCESS_KEY_ID é temporária (prefixo ASIA) e exige AWS_SESSION_TOKEN")
+    return S3Settings("natter", None, chave, segredo, token, regiao)
+
+
+@cache
+def s3_settings(alvo: str | None = None) -> S3Settings:
+    """Endpoint e credenciais do lake.
+
+    Sem argumento usa ``LAKE_TARGET``; ``s3_settings("natter")`` força a AWS real (usado pelo
+    diagnóstico da credencial, que testa a AWS seja qual for o alvo do pipeline).
+    """
+    if alvo is not None and alvo not in ALVOS_LAKE:
+        raise ValueError(f"alvo desconhecido: {alvo!r}; use {list(ALVOS_LAKE)}")
+    erros: list[str] = []
+    alvo = alvo or _alvo_do_ambiente(erros)
+    if erros:
+        raise ConfigError(erros)
+    settings = (_settings_local if alvo == "local" else _settings_natter)(erros)
+    if erros:
+        raise ConfigError(erros)
+    return settings
+
+
 @cache
 def s3() -> ConfigS3:
-    """Bucket, prefixo e região do data lake; exige as credenciais AWS no ambiente."""
+    """Bucket, prefixo e alvo do lake; valida também as credenciais do alvo escolhido."""
     erros: list[str] = []
     bucket = _obrigatoria("S3_BUCKET", erros)
     prefixo = _obrigatoria("S3_PREFIX", erros)
-    regiao = _obrigatoria("AWS_DEFAULT_REGION", erros)
-    # As chaves não ficam guardadas aqui: boto3 e DuckDB as leem do ambiente.
-    _obrigatoria("AWS_ACCESS_KEY_ID", erros)
-    _obrigatoria("AWS_SECRET_ACCESS_KEY", erros)
 
     if prefixo and prefixo.lower() not in _PLACEHOLDERS:
         if "/" in prefixo or "\\" in prefixo:
@@ -112,9 +212,15 @@ def s3() -> ConfigS3:
         if not prefixo.endswith(SUFIXO_PREFIXO) or prefixo == SUFIXO_PREFIXO:
             erros.append(f"S3_PREFIX={prefixo!r} deve seguir o formato <seu-primeiro-nome>_comex")
 
+    alvo = ""
+    try:
+        alvo = s3_settings().alvo
+    except ConfigError as erro:
+        erros.extend(erro.erros)
+
     if erros:
         raise ConfigError(erros)
-    return ConfigS3(bucket=bucket, prefixo=prefixo, regiao=regiao)
+    return ConfigS3(bucket=bucket, prefixo=prefixo, alvo=alvo)
 
 
 @cache
@@ -188,7 +294,8 @@ def validar(*grupos: str) -> None:
 _CONSTANTES: dict[str, Callable[[], Any]] = {
     "S3_BUCKET": lambda: s3().bucket,
     "S3_PREFIX": lambda: s3().prefixo,
-    "AWS_REGION": lambda: s3().regiao,
+    "LAKE_TARGET": lambda: s3().alvo,
+    "AWS_REGION": lambda: s3_settings().region,  # região do alvo atual (local ou natter)
     "ANO_INICIAL": lambda: anos().inicial,
     "ANO_FINAL": lambda: anos().final,
     "PG_URL": lambda: pg().url,
@@ -206,12 +313,20 @@ def __dir__() -> list[str]:
     return sorted([*globals(), *_CONSTANTES])
 
 
+def _descrever_s3() -> str:
+    cfg, settings = s3(), s3_settings()
+    endpoint = settings.endpoint_url or "AWS (padrão)"
+    token = " + session token" if settings.session_token else ""
+    return (
+        f"alvo={cfg.alvo}  endpoint={endpoint}  s3://{cfg.bucket}/{cfg.prefixo}/  "
+        f"região={settings.region}  credenciais=definidas{token}"
+    )
+
+
 def main() -> int:
     """Imprime um resumo da configuração (sem segredos). Código de saída 1 se houver erro."""
     descricoes: dict[str, Callable[[], str]] = {
-        "s3": lambda: (
-            f"s3://{s3().bucket}/{s3().prefixo}/  região={s3().regiao}  credenciais=definidas"
-        ),
+        "s3": _descrever_s3,
         "anos": lambda: (
             f"{anos().inicial} até {anos().final or 'o último disponível (detecção automática)'}"
         ),

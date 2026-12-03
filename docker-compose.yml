@@ -1,7 +1,9 @@
-# PostgreSQL local do projeto. Lê as variáveis PG_* do arquivo .env da raiz.
-#   Subir:   docker compose up -d
-#   Status:  docker compose ps        (deve aparecer "healthy")
-#   psql:    docker compose exec postgres psql -U comex -d comex
+# Serviços locais do projeto. Lê as variáveis do arquivo .env da raiz.
+#   Subir tudo:     docker compose up -d
+#   Só o lake:      docker compose up -d lake        (depois: python pipeline/00_preparar_lake.py)
+#   Status:         docker compose ps                (postgres "healthy", lake "Up")
+#   psql:           docker compose exec postgres psql -U comex -d comex
+#   Console do lake: http://localhost:9001           (LOCAL_S3_ACCESS_KEY / LOCAL_S3_SECRET_KEY)
 services:
   postgres:
     image: postgres:16
@@ -20,5 +22,27 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # Lake local compatível com S3 (MinIO), usado com LAKE_TARGET=local enquanto a credencial
+  # AWS da Natter não funciona. Mesmo bucket, prefixo e layout do S3 real.
+  # O MinIO deixou de publicar imagem Docker gratuita; esta é a mantida pela Chainguard.
+  # A imagem não tem shell nem curl, então não há healthcheck: quem espera o serviço
+  # responder é o pipeline/00_preparar_lake.py.
+  lake:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: comex_lake
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${LOCAL_S3_ACCESS_KEY:?defina LOCAL_S3_ACCESS_KEY no .env}
+      MINIO_ROOT_PASSWORD: ${LOCAL_S3_SECRET_KEY:?defina LOCAL_S3_SECRET_KEY no .env}
+      MINIO_SITE_REGION: ${LOCAL_S3_REGION:-us-east-1}
+    ports:
+      # Publicados só no localhost, como o banco
+      - "127.0.0.1:9000:9000"   # API S3 (LOCAL_S3_ENDPOINT)
+      - "127.0.0.1:9001:9001"   # console web
+    volumes:
+      - lakedata:/data
+
 volumes:
   pgdata:
+  lakedata:

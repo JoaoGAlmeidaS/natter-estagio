@@ -1,4 +1,5 @@
 requests>=2.32
+certifi>=2024.2
 tenacity>=8.2
 boto3>=1.34
 python-dotenv>=1.0

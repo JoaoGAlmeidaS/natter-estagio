@@ -2,12 +2,13 @@
 
 Pipeline do desafio Natter **"Do dado bruto à informação"**. Ele baixa as bases de exportação e importação por município do [Comex Stat (MDIC)](https://comexstat.mdic.gov.br), guarda os arquivos originais num data lake S3, trata os dados com DuckDB, carrega o resultado num PostgreSQL local e apresenta **soja, milho e algodão** num app Streamlit.
 
-> **Em construção.** O passo a passo completo está em [docs/ROTEIRO.md](docs/ROTEIRO.md).
+> **Em construção.** Fontes e layout dos dados: [docs/fontes.md](docs/fontes.md). Decisões e o contratempo da credencial AWS: [docs/decisoes.md](docs/decisoes.md).
 
 ## Fluxo
 
 ```
 Comex Stat (CSV) ──► Python (download local + manifesto) ──► S3 natter-estagio/<nome>_comex/ (bruto, imutável)
+                                                              (agora: lake local compatível com S3; depois: AWS da Natter)
                                                                    │
                                      DuckDB (lê direto do S3, trata e filtra soja/milho/algodão)
                                                                    │
@@ -19,8 +20,8 @@ Comex Stat (CSV) ──► Python (download local + manifesto) ──► S3 natt
 ## Pré-requisitos
 
 - Python 3.11 ou mais recente (desenvolvido com 3.14)
-- Docker Desktop, para o PostgreSQL 16 via `docker compose`
-- Credenciais AWS com acesso de leitura e escrita ao prefixo `<nome>_comex/` do bucket `natter-estagio`
+- Docker Desktop, para o PostgreSQL 16 e o lake local (MinIO) via `docker compose`
+- Para o S3 da Natter (`LAKE_TARGET=natter`): credenciais AWS com leitura e escrita no prefixo `<nome>_comex/` do bucket `natter-estagio`. Elas não são necessárias com o lake local.
 
 ## Setup rápido
 
@@ -31,9 +32,10 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt      # também instala o pacote local src/comex (modo editável)
 Copy-Item .env.example .env          # depois preencha o .env
-docker compose up -d
-docker compose ps                    # o serviço postgres deve ficar "healthy"
+docker compose up -d                 # PostgreSQL + lake local (MinIO)
+docker compose ps                    # postgres "healthy" e lake "Up"
 python -m comex.config               # confere o .env sem mostrar segredos
+python pipeline/00_preparar_lake.py  # espera o lake e cria o bucket local
 ```
 
 **Linux/macOS (bash)**
@@ -44,31 +46,117 @@ pip install -r requirements.txt
 cp .env.example .env
 docker compose up -d && docker compose ps
 python -m comex.config
+python pipeline/00_preparar_lake.py
 ```
 
 ### Variáveis do `.env`
 
 | Variável | Para quê |
 |---|---|
+| `LAKE_TARGET` | Para onde o lake aponta: `local` (MinIO do docker-compose) ou `natter` (AWS real) |
+| `S3_BUCKET`, `S3_PREFIX` | `natter-estagio` e `<seu-primeiro-nome>_comex` (sem barra), iguais nos dois alvos |
+| `LOCAL_S3_ENDPOINT`, `LOCAL_S3_ACCESS_KEY`, `LOCAL_S3_SECRET_KEY`, `LOCAL_S3_REGION` | Lake local. Os valores de desenvolvimento do `.env.example` funcionam como estão |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Credenciais fornecidas pela Natter (nunca versionar) |
-| `AWS_DEFAULT_REGION` | Região do bucket |
-| `S3_BUCKET`, `S3_PREFIX` | `natter-estagio` e `<seu-primeiro-nome>_comex` (sem barra) |
+| `AWS_SESSION_TOKEN` | Só para chaves temporárias (prefixo `ASIA`); senão, vazio |
+| `AWS_DEFAULT_REGION` | Região do bucket da Natter (`us-east-1`) |
 | `ANO_INICIAL`, `ANO_FINAL` | Intervalo de anos. `ANO_FINAL` vazio = detecta o último ano publicado |
 | `PG_HOST`, `PG_PORT`, `PG_DB`, `PG_USER`, `PG_PASSWORD` | PostgreSQL local do `docker-compose.yml` |
 
 **Porta 5432 ocupada** (por exemplo, por um PostgreSQL instalado na máquina): use `PG_PORT=5433` no `.env` e rode `docker compose up -d` de novo.
 
-### Testar as credenciais AWS sem AWS CLI
+## Lake: local ou AWS (`LAKE_TARGET`)
 
-O pipeline usa `boto3`, então o teste pode ser feito com ele mesmo:
+O data lake tem dois alvos com o **mesmo bucket, prefixo e layout**: o MinIO local do `docker-compose.yml` e o bucket `natter-estagio` na AWS. O código é o mesmo nos dois casos. Só muda o endpoint e as credenciais, escolhidos por `LAKE_TARGET` em `config.s3_settings()`. Todos os scripts registram no início para onde os dados vão (`alvo=local` ou `alvo=natter`).
+
+**Lake local** (`LAKE_TARGET=local`):
 
 ```bash
-python -c "import boto3, comex.config; print(boto3.client('sts').get_caller_identity()['Arn'])"
+docker compose up -d lake            # sobe só o lake
+python pipeline/00_preparar_lake.py  # espera o serviço e cria o bucket natter-estagio
+```
+
+- **Console web:** <http://localhost:9001>, com usuário e senha `LOCAL_S3_ACCESS_KEY`/`LOCAL_S3_SECRET_KEY`.
+- **API S3:** em `http://localhost:9000`. A AWS CLI também funciona com ela, passando `--endpoint-url` (exemplo na seção "Ingestão no lake").
+
+- **Exposição:** as duas portas ficam publicadas só em `127.0.0.1`.
+- **Imagem:** `cgr.dev/chainguard/minio`, porque o MinIO deixou de publicar imagem Docker gratuita.
+
+**AWS da Natter** (`LAKE_TARGET=natter`): preencha as `AWS_*` e teste a credencial antes de qualquer envio:
+
+```bash
+python pipeline/00_testar_credencial.py   # imprime só o código de erro, nunca as chaves
+```
+
+O bucket da AWS nunca é criado pelo projeto: `00_preparar_lake.py` só cria bucket no alvo local.
+
+### Contratempo da credencial AWS
+
+A credencial fornecida pela Natter é recusada pela AWS (`InvalidClientTokenId` / `InvalidAccessKeyId`). As causas locais foram descartadas: região, formato da chave, tipo da chave e ambiente.
+
+Enquanto a Natter não resolve, o projeto é desenvolvido contra o lake local, com o mesmo bucket, prefixo e layout. Quando a credencial funcionar, a migração é só configuração: trocar para `LAKE_TARGET=natter`, reenviar os arquivos brutos e reprocessar.
+
+Evidência sem segredos e procedimento de migração em [docs/decisoes.md](docs/decisoes.md#contratempo-da-credencial-aws).
+
+## Captura (Etapa 01)
+
+```bash
+python pipeline/01_extrair.py                    # ANO_INICIAL do .env até o último ano publicado
+python pipeline/01_extrair.py --anos 2010-2011   # teste rápido
+python pipeline/01_extrair.py --so-mestres       # só tabelas auxiliares e totais de conferência
+python pipeline/01_extrair.py --force            # rebaixa tudo
+```
+
+- **O que baixa:** EXP e IMP por município, as tabelas `NCM_SH`, `UF_MUN`, `PAIS` e `UF`, e os totais de conferência.
+- **Onde grava:** em `data/raw/<categoria>/`, com o nome original, e registra tamanho, SHA-256, ETag e data em `data/manifest/manifest.jsonl`. O histórico de 2010 a 2026 tem cerca de 2 GB.
+- **Reexecutar é seguro:** o que não mudou no servidor é pulado, e arquivos revisados pelo MDIC são rebaixados.
+- **Último ano:** é detectado lendo o início do arquivo, porque o servidor responde HTTP 200 até para arquivos que não existem. Detalhes em [docs/fontes.md](docs/fontes.md).
+
+**Certificado TLS e `--insecure`.** O servidor do MDIC não envia o certificado intermediário, e por isso o Python falha com `CERTIFICATE_VERIFY_FAILED`. O projeto inclui esse intermediário (`src/comex/certs/`, conferido por SHA-256), e a verificação TLS continua **ligada**.
+
+`--insecure` desliga a verificação. Use só se o MDIC trocar de certificado antes de o arquivo em `src/comex/certs/` ser atualizado (passo a passo em [docs/fontes.md](docs/fontes.md), seção 2.1). Com essa flag, o script emite um aviso e o manifesto registra `tls_verificado: false`.
+
+## Ingestão no lake (Etapa 02)
+
+```bash
+python pipeline/02_enviar_s3.py                            # envia tudo o que está no manifesto e confere
+python pipeline/02_enviar_s3.py --somente dados_mestres    # envio pequeno (teste de escrita)
+python pipeline/02_enviar_s3.py --somente exportacoes --anos 2025-2026
+python pipeline/02_enviar_s3.py --listar                   # lista o prefixo com tamanho e sha256
+python pipeline/02_enviar_s3.py --comparar-alvos           # lake local x AWS, chave a chave (só leitura)
+```
+
+O script mostra o destino antes de começar (`alvo`, endpoint e `s3://bucket/prefixo/`). Ele envia os arquivos de `data/raw/` **byte a byte, com o nome original**, neste layout:
+
+```
+s3://natter-estagio/<nome>_comex/
+├── exportacoes/ano=2010/EXP_2010_MUN.csv  …  ano=2026/   (partição Hive por ano)
+├── importacoes/ano=2010/IMP_2010_MUN.csv  …
+├── dados_mestres/NCM_SH.csv, UF_MUN.csv, PAIS.csv, UF.csv
+├── conferencia/EXP_TOTAIS_CONFERENCIA_MUN.csv, IMP_TOTAIS_CONFERENCIA_MUN.csv
+└── _manifest/manifest.jsonl
+```
+
+- **Metadados:** cada objeto leva `sha256`, `source_url` e `downloaded_at`, todos tirados do manifesto, e `ContentType: text/csv`.
+- **Reexecutar é seguro:**
+  - um objeto que já existe com o mesmo `sha256` e o mesmo tamanho é **pulado**;
+  - um arquivo revisado pelo MDIC (`sha256` diferente) é reenviado e aparece como **atualizado**;
+  - nada é apagado do lake.
+- **Conferência antes do envio:** o arquivo local é checado contra o SHA-256 do manifesto. Se algo mudou em `data/raw/` depois do download, o envio falha em vez de publicar bytes diferentes.
+- **Manifesto:** só vai para `_manifest/` numa execução completa e sem falhas. Assim ele sempre descreve exatamente o que está no lake.
+- **Conferência no fim:** o script lista o prefixo e confere cada arquivo por tamanho e `sha256`. Sai com código 1 se algo divergir.
+- **Trava de prefixo:** toda chave é montada por `comex.s3._key()`, que recusa qualquer caminho fora de `<S3_PREFIX>/` (`..`, `/` inicial etc.).
+
+**Verificação manual com a AWS CLI** (lake local; na AWS real, o mesmo comando sem `--endpoint-url` e com as credenciais da Natter):
+
+```bash
+AWS_ACCESS_KEY_ID=minioadmin_local AWS_SECRET_ACCESS_KEY=minioadmin_local_123 \
+  aws --endpoint-url http://localhost:9000 s3 ls s3://natter-estagio/<nome>_comex/ \
+  --recursive --human-readable --summarize
 ```
 
 ## Decisões (princípios)
 
-1. **O bruto é imutável.** O arquivo baixado vai para o S3 byte a byte, com o nome original, sem nenhuma transformação antes.
+1. **O bruto é imutável.** O arquivo baixado vai para o S3 (local ou AWS) byte a byte, com o nome original, sem nenhuma transformação antes.
 2. **Toda etapa é idempotente.** Rodar duas vezes leva ao mesmo estado final, sem linhas duplicadas e sem reenviar arquivos iguais.
 3. **Códigos com zero à esquerda são texto.** `SH4` (ex.: `0201`) é sempre `CHAR(4)`. Tudo é lido como texto primeiro e só depois convertido.
 4. **A granularidade é honesta.** A base municipal é **SH4**, não NCM de 8 dígitos, e nenhuma operação recebe um NCM. A `dim_ncm` fica na granularidade SH4.

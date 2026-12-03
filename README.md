@@ -37,6 +37,7 @@ docker compose ps                    # postgres "healthy" e lake "Up"
 python -m comex.config               # confere o .env sem mostrar segredos
 python pipeline/00_preparar_lake.py  # espera o lake e cria o bucket local
 python -m comex.db                    # cria as tabelas no PostgreSQL (idempotente)
+python pipeline/run_all.py           # baixa, envia ao lake, carrega e valida
 ```
 
 **Linux/macOS (bash)**
@@ -49,6 +50,7 @@ docker compose up -d && docker compose ps
 python -m comex.config
 python pipeline/00_preparar_lake.py
 python -m comex.db
+python pipeline/run_all.py
 ```
 
 ### Variáveis do `.env`
@@ -203,6 +205,77 @@ python -m comex.transform --anos 2024-2025 --fluxos exportacoes
 - **Resultado (2010–2026):** US$ 809,18 bi exportados e US$ 9,07 bi importados, em cerca de 1 min no lake local.
 
 Detalhes, medições e a leitura do `NCM_SH.csv`, que tem 3 linhas com aspas soltas: [docs/decisoes.md](docs/decisoes.md#transformação-no-duckdb).
+
+## Carga (Etapa 03)
+
+```bash
+python pipeline/03_transformar_carregar.py                   # todos os anos do lake
+python pipeline/03_transformar_carregar.py --anos 2025-2026  # só reprocessa esses anos
+```
+
+O script roda a transformação acima e grava o resultado no PostgreSQL. No fim, mostra linhas, KG e FOB por fluxo e ano **lidos do próprio banco** e confere esses números com os do DuckDB.
+
+### Estratégia de reexecução
+
+1. `criar_schema()`: `create_all` só cria o que não existe.
+2. **Dimensões**: `INSERT ... ON CONFLICT (pk) DO UPDATE SET ...` (upsert via `sqlalchemy.dialects.postgresql.insert`). Reexecutar atualiza nomes, não duplica.
+3. **Fatos**: para cada fluxo e cada **ano processado**, numa **única transação** (`with engine.begin() as conn:`):
+   - `DELETE FROM fato_x WHERE ano = :ano`
+   - `INSERT` do ano inteiro em lotes de 10.000 (`conn.execute(insert(Fato), lote_de_dicts)`. O SQLAlchemy 2.0 usa "insertmanyvalues", que é rápido).
+   - Se qualquer passo falhar, rollback: o banco nunca fica com ano pela metade.
+4. Registrar a execução em `etl_execucoes` (status `sucesso`/`erro`, linhas, anos).
+
+Resultado: rodar 1x ou 10x dá o mesmo estado; uma revisão do MDIC num ano é refletida na próxima carga desse ano.
+
+Detalhes da implementação:
+
+- **Upsert:** linha de dimensão idêntica à do banco não é regravada. O resumo separa as linhas inseridas, atualizadas e inalteradas.
+- **Dimensões nunca apagam:** um código que sumiu da tabela mestre continua no banco, porque fatos antigos dependem dele pela FK.
+- **Anos fora do pedido não são tocados:** `--anos 2026` só apaga e regrava 2026.
+- **Registro da execução:** a linha em `etl_execucoes` é criada como `executando` antes da carga. Por isso, mesmo uma queda do processo deixa rastro.
+- **Erro:** a mensagem gravada passa por uma máscara que troca qualquer chave do `.env` por `***`, e diz quais anos já tinham sido gravados.
+
+**Medido (2010–2026, lake local):**
+- a primeira carga gravou 1.274 + 5.570 + 281 linhas de dimensões e 221.524 + 10.236 de fatos;
+- cada carga levou de 47 s a 2 min, porque a leitura do lake local oscila; a gravação no PostgreSQL ficou em cerca de 25 s;
+- a segunda carga deu 0 inserções e 0 atualizações nas dimensões, e cada ano foi apagado e regravado com as mesmas linhas;
+- o md5 de todas as tabelas ficou idêntico antes e depois.
+
+## Validação (Etapa 04)
+
+```bash
+python pipeline/04_validar.py                  # todas as checagens, menos a API (~1 min: lê o lake)
+python pipeline/04_validar.py --conferir-api   # + 1 número contra a API pública do Comex Stat
+python pipeline/04_validar.py --rapido         # só o PostgreSQL (pula 1 e 5)
+```
+
+Cada checagem imprime `OK`, `FALHA` ou `PULADA`. O script sai com código 1 se alguma falhar.
+
+| # | Checagem | Resultado medido (2010–2026) |
+|---|---|---|
+| 1 | **Reconciliação lake × PostgreSQL:** linhas, KG e FOB por fluxo, ano e SH4. O lado do lake é uma agregação independente dos CSV brutos, sem o código da transformação | 238 grupos idênticos; 231.760 linhas no lake e 231.760 no banco |
+| 2 | **Sem multiplicação:** linhas e FOB da `vw_comercio` = soma dos dois fatos | 231.760 = 231.760 |
+| 3 | **Integridade:** 0 órfãos (cada fato × cada dimensão) | 0 |
+| 4 | **Unicidade:** nenhuma chave repetida nos fatos nem nas dimensões | 0 |
+| 5 | **Totais oficiais:** base **sem filtro** (todos os SH4) × `*_TOTAIS_CONFERENCIA_MUN.csv`, lido do lake | 34/34 arquivos com linhas, KG e FOB iguais |
+| 6a | Soja em grão (1201) é o maior FOB exportado em todo ano | 17/17 anos |
+| 6b | Preço médio da soja em grão entre 300 e 700 US$/t | de 344 (2020) a 591 (2022) |
+| 6c | Último mês carregado de 1 a 4 meses antes de hoje | 10/2026, 2 meses antes de 12/2026 |
+| 6d | Fatos só com os SH4 escolhidos, e a `dim_ncm` marca exatamente esses 7 | 7 SH4 |
+| 7 | Última carga em `etl_execucoes` terminou com `sucesso` (a idempotência é testada em `tests/test_load.py`) | sucesso |
+| 8 | **Conferência externa** (`--conferir-api`): exportação de soja em grão (1201) em 2023 no banco × API pública `api-comexstat.mdic.gov.br/cities` | US$ 53.244.619.427 e 101.869.890.463 kg nos dois |
+
+A checagem 8 envia à API só o filtro da consulta (fluxo, período e SH4), sem nenhum dado do projeto. Detalhes em [docs/decisoes.md](docs/decisoes.md#validação).
+
+## Comando único
+
+```bash
+python pipeline/run_all.py                            # 01 → 02 → 03 → 04, todos os anos
+python pipeline/run_all.py --anos 2025-2026           # só esses anos, em todas as etapas
+python pipeline/run_all.py --desde 03 --conferir-api  # lake já pronto: recarrega e valida
+```
+
+Roda as quatro etapas em sequência, mostra o tempo de cada uma e **para na primeira que falhar**, com o código de saída dela. `--anos` e `--fluxos` são repassados às etapas que os aceitam. Todas as etapas são idempotentes, então rodar de novo é seguro.
 
 ## Decisões (princípios)
 

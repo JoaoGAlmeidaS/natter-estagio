@@ -222,6 +222,91 @@ Antes da carga, cada fato passa por `ANTI JOIN` com cada dimensão. Um código a
 
 **Resultado conferido:** US$ 809,18 bi exportados e US$ 9,07 bi importados (2010–2026), os mesmos totais medidos direto dos arquivos brutos na seleção dos produtos. As dimensões ficaram com 1.274 SH4 (7 selecionados), 5.570 municípios e 281 países.
 
+## Carga no PostgreSQL
+
+`src/comex/load.py` grava no banco as tabelas da transformação, com a estratégia de reexecução do README: upsert nas dimensões, DELETE + INSERT por ano numa transação nos fatos, e registro em `etl_execucoes`. O comando é `pipeline/03_transformar_carregar.py`.
+
+### Atomicidade por ano
+
+Cada fluxo e ano é uma transação: um erro no meio desfaz **só aquele ano**, e os anos já gravados ficam. A alternativa, uma transação única para os 34 arquivos, deixaria o banco intacto em qualquer erro, mas perderia o trabalho dos anos que deram certo.
+
+Com transação por ano, reprocessar `--anos 2026` (o caso comum, quando o MDIC publica um mês novo) não toca 2010–2025. Os testes provam três coisas:
+- **Revisão de um ano:** o FOB muda no lake, só aquele ano é recarregado, e os outros ficam até com o mesmo `carregado_em`.
+- **Falha no meio:** um erro depois do DELETE e do primeiro lote devolve o ano ao estado anterior, linha a linha.
+- **Erro registrado:** a execução aparece em `etl_execucoes` como `erro`, com a mensagem.
+
+### Upsert sem regravar linha igual
+
+O `ON CONFLICT DO UPDATE` tem `WHERE (dim.*) IS DISTINCT FROM (excluded.*)`. Uma linha idêntica à do banco não é regravada, o que evita versões novas da linha à toa no PostgreSQL.
+
+O `RETURNING (xmax = 0)` separa inseridas de atualizadas; as inalteradas são as que não voltam no `RETURNING`. Na segunda carga real, as três dimensões deram 0 inserções e 0 atualizações.
+
+### Dimensões nunca apagam
+
+Se um país ou município sumir da tabela mestre, ele continua no banco: fatos de anos anteriores dependem dele pela FK, e apagá-lo quebraria a carga ou exigiria cascata. O nome fica o último publicado.
+
+### Efeito de mudar `produtos.py`
+
+A carga substitui os anos processados. Para incluir ou tirar um SH4, é preciso **recarregar todos os anos** com `python pipeline/03_transformar_carregar.py`, sem `--anos`, porque anos não reprocessados ficariam com a seleção antiga. A checagem 6d da validação detecta essa mistura: ela exige que os SH4 dos fatos sejam exatamente os marcados.
+
+### Registro em `etl_execucoes`
+
+- **Início:** a linha é criada como `executando` e commitada **antes** da transformação. Se o processo morrer, ela fica como evidência (a checagem 7 falha nesse caso).
+- **Fim:** a linha recebe `sucesso` ou `erro`, `finalizado_em`, os anos de fato carregados por fluxo (ex.: `2010-2026 (exportacoes, importacoes)`) e as linhas inseridas.
+- **Origem:** `alvo: s3://bucket/prefixo/`, para saber se o dado veio do lake local ou da AWS.
+- **Mensagem de erro:**
+  - passa por `load.sem_segredos()`, que troca qualquer chave ou senha do `.env` por `***`;
+  - é truncada em 2.000 caracteres;
+  - diz quais anos já tinham sido gravados antes do erro.
+
+### Tempo
+
+Na carga completa (2010–2026), a gravação no PostgreSQL ficou estável em cerca de 25 s, com lotes de 10.000 e o `insertmanyvalues` do SQLAlchemy.
+
+O total variou de **47 s a 126 s** em quatro execuções iguais. A diferença está na leitura do lake local:
+- **as importações** levaram de 17 a 69 s;
+- **pausas avulsas** de 8 a 40 s apareceram em pontos diferentes a cada vez.
+
+Nada disso se reproduz com um ano isolado, que leva cerca de 5 s de ponta a ponta. É a vazão do MinIO atrás do proxy de portas do Docker Desktop, a mesma causa das 4 threads da seção anterior.
+
+## Validação
+
+`src/comex/quality.py` e `pipeline/04_validar.py`. As checagens e o resultado medido estão na tabela do README. Aqui ficam as decisões por trás delas.
+
+- **Reconciliação independente:** o lado do lake na checagem 1 **não usa o código de `transform`**. Uma única leitura por fluxo agrupa todos os SH4 por ano e conta, para os 7 escolhidos, as chaves `(mês, país, município)` distintas, que é o número de linhas que o banco deve ter depois do `GROUP BY`.
+  - Assim, um erro na transformação (filtro, cast ou soma) aparece como divergência em vez de se repetir dos dois lados.
+  - A mesma leitura serve à checagem 5, então o lake é lido uma vez só (cerca de 20 s).
+- **Totais oficiais com a base sem filtro:** compara todos os SH4, inclusive a única linha com `VL_FOB = -1` (SH4 8308, fora da seleção), que entra na soma oficial.
+  - Os 34 arquivos batem em linhas, KG e FOB, como já tinha sido medido na exploração ([fontes.md](fontes.md), seção 6), mas agora lendo do lake.
+- **Faixas de sanidade:**
+  - **Preço da soja:** a faixa de 300 a 700 US$/t vem da medição de 2010–2026 (de 344 a 591), com folga para os dois lados.
+  - **Defasagem:** de 1 a 4 meses, porque o MDIC publica o mês M no início de M+1. Ela só é conferida se o último ano carregado for o corrente ou o anterior; numa carga só de anos antigos, a checagem aparece como `PULADA`.
+- **Idempotência:** coberta por teste automatizado (`tests/test_load.py`, a mesma carga duas vezes dá o mesmo estado).
+  - Na base real, a segunda carga deixou o md5 de todas as tabelas idêntico.
+  - O `04` confere que a última execução registrada terminou com sucesso.
+- **Uma falha não esconde as outras:** um erro inesperado numa checagem, como o lake fora do ar, vira `FALHA` dela, e as demais continuam.
+
+### Conferência externa (item 8 do roteiro)
+
+Em vez de copiar um número do site à mão, o `04_validar.py --conferir-api` consulta a **API pública do Comex Stat** (`POST https://api-comexstat.mdic.gov.br/cities`), que serve a mesma base por município.
+
+**Pedido**, sem nenhum dado do projeto ou do usuário, com o User-Agent genérico do pipeline:
+
+```json
+{"flow": "export", "monthDetail": false, "period": {"from": "2023-01", "to": "2023-12"},
+ "filters": [{"filter": "heading", "values": ["1201"]}], "details": ["heading"],
+ "metrics": ["metricFOB", "metricKG"]}
+```
+
+**Resultado em 03/12/2026:** exportação de soja em grão (SH4 1201) em 2023.
+
+| Fonte | FOB (US$) | KG líquido |
+|---|---|---|
+| API do Comex Stat | 53.244.619.427 | 101.869.890.463 |
+| PostgreSQL (`fato_exportacoes`) | 53.244.619.427 | 101.869.890.463 |
+
+O mesmo número pode ser conferido no site [comexstat.mdic.gov.br](https://comexstat.mdic.gov.br): Exportação, municípios, 2023, SH4 1201.
+
 ## Contratempo da credencial AWS
 
 ### O que aconteceu
@@ -283,6 +368,6 @@ Para não parar o projeto, as fases seguintes rodam contra um **lake local compa
 3. Enviar primeiro um subconjunto pequeno (teste de escrita) e depois tudo.
    - Os bytes enviados são os de `data/raw/`, conferidos pelo SHA-256 do manifesto.
 4. Comparar os dois alvos chave a chave, por tamanho e pelo metadado `sha256`.
-5. Reprocessar lendo do S3 real e validar. As somas devem ser idênticas às da execução com o lake local.
+5. Reprocessar lendo do S3 real e validar (`python pipeline/run_all.py --desde 03 --conferir-api`). As somas devem ser idênticas às da execução com o lake local.
 
 Se a credencial não for resolvida até o prazo, a entrega segue com `LAKE_TARGET=local`, esta evidência e o procedimento acima pronto para execução.

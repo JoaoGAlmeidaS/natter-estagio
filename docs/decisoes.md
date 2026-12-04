@@ -415,9 +415,11 @@ Se o banco cair no meio do uso, o erro do SQLAlchemy vira uma mensagem amigável
 
 ## Contratempo da credencial AWS
 
+> **Resolvido em 03/12/2026:** a Natter atualizou a chave, e a migração foi feita no mesmo dia ([resultado](#migração-para-o-s3-da-natter-fase-11-do-roteiro)). O registro abaixo fica como histórico.
+
 ### O que aconteceu
 
-A credencial fornecida pela Natter para o bucket `natter-estagio` é **recusada pela AWS como inexistente**. Toda chamada autenticada falha antes de chegar às permissões do bucket, tanto pelo `boto3` quanto pela AWS CLI.
+A credencial fornecida inicialmente pela Natter para o bucket `natter-estagio` foi **recusada pela AWS como inexistente**. Toda chamada autenticada falhava antes de chegar às permissões do bucket, tanto pelo `boto3` quanto pela AWS CLI.
 
 Diagnóstico registrado por `python pipeline/00_testar_credencial.py`, que não imprime valores de chaves:
 
@@ -455,7 +457,7 @@ Diagnóstico da credencial AWS da Natter (sts:GetCallerIdentity)
 
 Para não parar o projeto, as fases seguintes rodam contra um **lake local compatível com S3**. A troca de destino depende só de configuração:
 
-- **Mesmo endereço lógico nos dois alvos:** bucket `natter-estagio`, prefixo `joao_comex/` e o mesmo layout de chaves. As leituras `s3://natter-estagio/joao_comex/...` não mudam.
+- **Mesmo endereço lógico nos dois alvos:** bucket `natter-estagio`, o mesmo prefixo e o mesmo layout de chaves. As leituras `s3://natter-estagio/<prefixo>/...` não mudam. No desenvolvimento o prefixo era `joao_comex/`; na migração passou a `joaoga_comex/` ([motivo](#migração-para-o-s3-da-natter-fase-11-do-roteiro)).
 - **Um único ponto de troca:** `LAKE_TARGET=local|natter` no `.env`. Quem resolve a escolha é `config.s3_settings()`, que fornece endpoint e credenciais. Todo acesso passa por `comex.s3.get_client()` (boto3) e, na Fase 6, pelo secret do DuckDB montado a partir do mesmo `s3_settings()`.
 - **Serviço:** MinIO no `docker-compose.yml` (serviço `lake`), publicado só em `127.0.0.1:9000` (API) e `127.0.0.1:9001` (console).
   - O MinIO deixou de publicar imagem Docker gratuita, por isso foi usada `cgr.dev/chainguard/minio:latest`.
@@ -467,13 +469,51 @@ Para não parar o projeto, as fases seguintes rodam contra um **lake local compa
   - os loggers do botocore ficam em WARNING, porque no DEBUG eles registrariam o access key ID.
 - **Plano B:** pasta local com o mesmo layout (`LAKE_TARGET=pasta`). Não foi necessário, porque o container subiu na primeira tentativa.
 
-### Migração quando a credencial funcionar (Fase 11 do roteiro)
+### Migração para o S3 da Natter (Fase 11 do roteiro)
 
-1. Atualizar o `.env` com a credencial nova e conferir com `python pipeline/00_testar_credencial.py`, que deve terminar em `resultado: OK`.
-2. Trocar para `LAKE_TARGET=natter`.
+Executada em 03/12/2026, no mesmo dia em que a Natter atualizou a chave. O código de leitura e envio não mudou: só a configuração (`LAKE_TARGET=natter`) e o prefixo.
+
+**Procedimento:**
+
+1. Conferir a credencial com `python pipeline/00_testar_credencial.py`, que deve terminar em `resultado: OK`.
+2. Trocar para `LAKE_TARGET=natter` e listar o prefixo antes de gravar (`02_enviar_s3.py --listar`, só leitura).
 3. Enviar primeiro um subconjunto pequeno (teste de escrita) e depois tudo.
    - Os bytes enviados são os de `data/raw/`, conferidos pelo SHA-256 do manifesto.
-4. Comparar os dois alvos chave a chave, por tamanho e pelo metadado `sha256`.
+4. Comparar os dois alvos chave a chave, por tamanho e pelo metadado `sha256` (`02_enviar_s3.py --comparar-alvos`).
 5. Reprocessar lendo do S3 real e validar (`python pipeline/run_all.py --desde 03 --conferir-api`). As somas devem ser idênticas às da execução com o lake local.
 
-Se a credencial não for resolvida até o prazo, a entrega segue com `LAKE_TARGET=local`, esta evidência e o procedimento acima pronto para execução.
+**Diagnóstico da credencial nova** (o número da conta sai mascarado):
+
+```
+Diagnóstico da credencial AWS da Natter (sts:GetCallerIdentity)
+  horário (UTC): 2026-12-03T23:46:36Z
+  região: us-east-1
+  prefixo da chave: AKIA (chave permanente de usuário IAM)
+  formato do access key ID: ok
+  formato do secret: ok
+  AWS_SESSION_TOKEN definido: não
+  resultado: OK (credencial aceita pela AWS)
+  identidade: arn:aws:iam::********1478:user/natter.estagio
+```
+
+**Prefixo: `joao_comex/` → `joaoga_comex/`.** A listagem de antes do envio mostrou que `joao_comex/` já estava ocupado no bucket. Eram 37 objetos gravados em 28/11/2026, num layout sem as pastas `ano=AAAA/` e sem o metadado `sha256`, que não pertencem a este projeto. Nada foi gravado nem apagado ali. O projeto passou a usar `joaoga_comex/` nos dois alvos: o MinIO local também recebeu os arquivos no prefixo novo, para a comparação ser chave a chave.
+
+**Resultado:**
+
+| Passo | Resultado |
+|---|---|
+| Teste de escrita (`--somente dados_mestres`) | 4 arquivos, 7,9 MB em 4 s; tamanho e `sha256` conferidos |
+| Envio completo | 37 arquivos enviados e 4 pulados (já enviados no teste), 2.028 MB em 548 s; conferência 40/40 |
+| `--comparar-alvos` | 41 objetos nos dois alvos (40 de dados + manifesto): **100% igual** |
+| Etapa 03 lendo da AWS | 186 s; 221.524 linhas de exportação e 10.236 de importação |
+| Etapa 04 lendo da AWS | 90 s; **11/11 checagens OK**, inclusive a conferência na API do Comex Stat |
+| Banco antes × depois | **Idêntico**: os 238 grupos fluxo × ano × SH4 (linhas, KG e FOB), as dimensões e o MD5 de todas as linhas dos dois fatos |
+
+A carga ficou registrada em `etl_execucoes` com `origem = natter: s3://natter-estagio/joaoga_comex/`.
+
+**Ajuste de segurança feito na migração.** A espera pelo lake (`s3.aguardar_lake`) testava o serviço com `list_buckets`. No MinIO isso não importa, mas na AWS essa chamada listaria a conta inteira da Natter, fora do prefixo do projeto. Ela passou a sondar só o prefixo, com `list_objects_v2(Prefix="<prefixo>/", MaxKeys=1)`. Um teste com o `Stubber` do botocore garante que, no alvo `natter`, essa é a única chamada feita.
+
+**Depois da migração:**
+- `LAKE_TARGET=natter` virou o padrão do `.env.example`;
+- o MinIO (`LAKE_TARGET=local`) continua no `docker-compose.yml` como ambiente de desenvolvimento, para rodar o projeto sem credencial AWS;
+- os dois lakes têm cópias idênticas em `joaoga_comex/`.

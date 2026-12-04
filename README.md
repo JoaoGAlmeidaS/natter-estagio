@@ -122,7 +122,7 @@ O código é o mesmo nos dois caminhos. Só mudam o endpoint e as credenciais, e
 | Lake | Bucket `natter-estagio` na AWS (`us-east-1`) | Serviço `lake` do `docker-compose.yml` |
 | Credencial | `AWS_*`, fornecida pela Natter | `LOCAL_S3_*` de desenvolvimento |
 | Bucket | Já existe (é da Natter); o projeto nunca cria | Criado por `00_preparar_lake.py` |
-| Situação | Pronto, aguardando a credencial (ver [contratempo](#contratempo-da-credencial-aws)) | Usado no desenvolvimento e testado do zero num clone limpo |
+| Situação | **Em uso**: lake da entrega desde 03/12/2026 ([migração](docs/decisoes.md#migração-para-o-s3-da-natter-fase-11-do-roteiro)) | Ambiente de desenvolvimento (usado enquanto a credencial era recusada), testado do zero num clone limpo |
 
 Nos dois caminhos, o layout no lake é o mesmo: `s3://natter-estagio/<nome>_comex/`, como mostrado na [Ingestão](#ingestão-no-lake-etapa-02).
 
@@ -170,8 +170,8 @@ streamlit run app/streamlit_app.py                        # painel em http://loc
 ```
 
 - **Bucket:** o projeto nunca cria bucket na AWS. Com `LAKE_TARGET=natter`, o `00_preparar_lake.py` não faz nada.
-- **Vindo do caminho B:** o `run_all.py` reenvia os brutos de `data/raw/` e reprocessa lendo do S3. O `02_enviar_s3.py --comparar-alvos` compara os dois lakes chave a chave, só lendo. O passo a passo está em [docs/decisoes.md](docs/decisoes.md#migração-quando-a-credencial-funcionar-fase-11-do-roteiro).
-- **O que foi testado:** este caminho foi conferido sem acessar a AWS. A configuração com `LAKE_TARGET=natter` passou, e os testes simulam o S3. Ele ainda não rodou contra o bucket real, porque a credencial recebida é recusada (seção abaixo).
+- **Vindo do caminho B:** o `run_all.py` reenvia os brutos de `data/raw/` e reprocessa lendo do S3. O `02_enviar_s3.py --comparar-alvos` compara os dois lakes chave a chave, só lendo. O passo a passo está em [docs/decisoes.md](docs/decisoes.md#migração-para-o-s3-da-natter-fase-11-do-roteiro).
+- **O que foi testado:** a migração rodou contra o bucket real em 03/12/2026, no prefixo `joaoga_comex/`. Foram enviados 2 GB em 9 min, e a comparação com o lake local deu 100% igual nos 41 objetos. Lendo da AWS, a etapa 03 levou 3 min e a 04 levou 1,5 min, com as 11 checagens OK. O banco ficou idêntico ao carregado do lake local, linha a linha.
 
 ### Caminho B: lake local (MinIO)
 
@@ -203,9 +203,11 @@ streamlit run app/streamlit_app.py    # painel em http://localhost:8501
 
 ### Contratempo da credencial AWS
 
-A credencial fornecida pela Natter é recusada pela AWS (`InvalidClientTokenId` / `InvalidAccessKeyId`). As causas locais foram descartadas: região, formato da chave, tipo da chave e ambiente.
+A credencial fornecida inicialmente pela Natter foi recusada pela AWS (`InvalidClientTokenId` / `InvalidAccessKeyId`). As causas locais foram descartadas: região, formato da chave, tipo da chave e ambiente.
 
-Por isso, o projeto foi desenvolvido pelo caminho B, com o mesmo bucket, prefixo e layout. Quando a credencial funcionar, a migração é só configuração: seguir o caminho A, que reenvia os arquivos brutos e reprocessa.
+Por isso, o projeto foi desenvolvido pelo caminho B, com o mesmo bucket, prefixo e layout.
+
+**Resolvido em 03/12/2026.** A Natter atualizou a chave, e a migração para o caminho A foi feita no mesmo dia, sem código novo de leitura ou envio: os mesmos arquivos foram reenviados e reprocessados lendo do S3. O resultado está em [docs/decisoes.md](docs/decisoes.md#migração-para-o-s3-da-natter-fase-11-do-roteiro). O MinIO continua no projeto como ambiente de desenvolvimento.
 
 A evidência, sem segredos, e o procedimento de migração estão em [docs/decisoes.md](docs/decisoes.md#contratempo-da-credencial-aws).
 
@@ -502,7 +504,7 @@ A busca dos candidatos, a lista de SH6 de cada SH4 e o FOB de cada exclusão est
 ```bash
 ruff check .            # lint
 ruff format --check .   # formatação
-pytest                  # 316 testes
+pytest                  # 322 testes
 ```
 
 - **Banco:** os testes que usam o PostgreSQL criam um schema temporário `teste_*` e o apagam no fim. Sem o banco de pé (`docker compose up -d postgres`), eles são pulados, com o aviso.
@@ -523,7 +525,6 @@ Um grep mais largo, como `AKIA|aws_secret`, acha só falsos positivos:
 
 ## Limitações e próximos passos
 
-- **S3 da Natter:** o caminho A está pronto, mas ainda não rodou contra o bucket real. A migração depende da credencial ([procedimento](docs/decisoes.md#migração-quando-a-credencial-funcionar-fase-11-do-roteiro)).
 - **Escopo dos produtos:**
   - ficaram de fora os SH4 mistos (1102, 1512, 1207) e os têxteis de algodão (capítulos 52 a 63);
   - um próximo passo seria ratear os mistos pela base nacional, que tem NCM de 8 dígitos mas não tem município.

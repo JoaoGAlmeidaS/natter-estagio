@@ -9,6 +9,7 @@ sensíveis. Nunca imprime o valor das chaves nem a mensagem devolvida pela AWS.
 O resultado é o texto registrado em docs/decisoes.md ("Contratempo da credencial").
 """
 
+import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
@@ -29,6 +30,8 @@ TIPOS_DE_CHAVE = {
 TAMANHO_KEY_ID = 20
 TAMANHO_SECRET = 40
 _CARACTERES_SECRET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+# arn:<partição>:<serviço>:<região>:<conta de 12 dígitos>:<recurso>
+_CONTA_NO_ARN = re.compile(r"^(arn:[^:]*:[^:]*:[^:]*:)(\d{12})(:)")
 
 
 def criar_cliente_sts(settings: S3Settings) -> Any:
@@ -52,6 +55,15 @@ def _formato_key_id(valor: str) -> str:
 def _formato_secret(valor: str) -> str:
     ok = len(valor) == TAMANHO_SECRET and set(valor) <= _CARACTERES_SECRET
     return "ok" if ok else f"inesperado (o esperado são {TAMANHO_SECRET} caracteres base64)"
+
+
+def mascarar_conta(arn: str) -> str:
+    """Esconde o número da conta AWS no ARN (fica só o final, para reconhecer a conta).
+
+    O número não é uma credencial, mas identifica a conta da Natter, e esta saída vai
+    para a documentação de um repositório público.
+    """
+    return _CONTA_NO_ARN.sub(lambda m: f"{m[1]}{'*' * 8}{m[2][-4:]}{m[3]}", arn)
 
 
 def diagnosticar(
@@ -84,7 +96,10 @@ def diagnosticar(
         # conter detalhes da requisição.
         linhas += ["resultado: FALHA", f"código: {type(erro).__name__} (sem resposta da AWS)"]
         return False, linhas
-    linhas += ["resultado: OK (credencial aceita pela AWS)", f"identidade: {identidade['Arn']}"]
+    linhas += [
+        "resultado: OK (credencial aceita pela AWS)",
+        f"identidade: {mascarar_conta(identidade['Arn'])}",
+    ]
     return True, linhas
 
 

@@ -7,6 +7,7 @@ import importlib.util
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from botocore.stub import Stubber
 
 from comex.config import S3Settings
@@ -67,14 +68,30 @@ def test_formato_inesperado_e_apontado_sem_mostrar_o_valor():
     assert "formato do secret: inesperado" in texto
 
 
-def test_sucesso_mostra_a_identidade():
-    arn = "arn:aws:iam::000000000000:user/estagio-teste"
+def test_sucesso_mostra_a_identidade_com_a_conta_mascarada():
+    arn = "arn:aws:iam::123456789012:user/estagio-teste"
     ok, texto = _diagnosticar_com(
         lambda stub: stub.add_response(
-            "get_caller_identity", {"UserId": "ID", "Account": "000000000000", "Arn": arn}
+            "get_caller_identity", {"UserId": "ID", "Account": "123456789012", "Arn": arn}
         )
     )
     assert ok
     assert "resultado: OK" in texto
-    assert arn in texto
+    assert "identidade: arn:aws:iam::********9012:user/estagio-teste" in texto
+    assert "123456789012" not in texto
     assert SEGREDO_FALSO not in texto
+
+
+@pytest.mark.parametrize(
+    ("arn", "esperado"),
+    [
+        (
+            "arn:aws:sts::123456789012:assumed-role/papel/sessao",
+            "arn:aws:sts::********9012:assumed-role/papel/sessao",
+        ),
+        ("arn:aws:iam::123456789012:root", "arn:aws:iam::********9012:root"),
+        ("sem-formato-de-arn", "sem-formato-de-arn"),
+    ],
+)
+def test_mascarar_conta(arn, esperado):
+    assert testar_credencial.mascarar_conta(arn) == esperado

@@ -4,6 +4,8 @@
 > com o Claude Code, fase por fase. Não é a documentação do projeto: as decisões
 > finais e os desvios deste plano (com o motivo de cada um) estão em
 > docs/decisoes.md e docs/fontes.md.
+> O "STATUS ATUAL" abaixo é de 03/12/2026, quando a credencial ainda era
+> recusada; a migração para o S3 da Natter foi feita no mesmo dia.
 
 ---
 

@@ -32,7 +32,7 @@ etl_execucoes (log)            vw_comercio = os dois fatos + nomes das dimensõe
 ## `dim_ncm`
 
 Uma linha por SH4. São todos os 1.274 SH4 da tabela `NCM_SH.csv`, não só os escolhidos.
-- **Da NCM para o SH4:** a tabela da fonte tem uma linha por NCM de 8 dígitos, e a dimensão fica com uma linha por SH4. A carga falha se um SH4 tiver mais de um nome, SH2 ou seção.
+- **Da NCM para o SH4:** a tabela da fonte tem uma linha por SH6, e a dimensão fica com uma linha por SH4. A carga falha se um SH4 tiver mais de um nome, SH2 ou seção.
 - **Por que o nome `dim_ncm`:** foi mantido por exigência do desafio. A base municipal não tem NCM, então o grão é SH4.
 
 | Coluna | Tipo | Chave | Descrição | Origem |

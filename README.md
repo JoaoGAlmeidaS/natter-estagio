@@ -58,7 +58,7 @@ A linha `-e .` instala o próprio pacote `src/comex` em modo editável. Assim, `
 **Windows (PowerShell)**
 
 ```powershell
-git clone https://github.com/<usuário>/natter-estagio.git
+git clone https://github.com/JoaoGAlmeidaS/natter-estagio.git
 cd natter-estagio
 python -m venv .venv
 .venv\Scripts\Activate.ps1
@@ -69,7 +69,7 @@ Copy-Item .env.example .env       # depois preencha o .env (tabela abaixo e o ca
 **Linux/macOS (bash)**
 
 ```bash
-git clone https://github.com/<usuário>/natter-estagio.git && cd natter-estagio
+git clone https://github.com/JoaoGAlmeidaS/natter-estagio.git && cd natter-estagio
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
@@ -221,7 +221,7 @@ A evidência, sem segredos, e o procedimento de migração estão em [docs/decis
 | 01 | `01_extrair.py` | Baixa cerca de 2 GB do Comex Stat para `data/raw/` e grava o manifesto | ~1 min (depende da rede) |
 | 02 | `02_enviar_s3.py` | Envia os brutos ao lake, byte a byte, e confere cada arquivo | ~30 s se o lake já tem os arquivos; na primeira vez, o envio dos ~2 GB |
 | 03 | `03_transformar_carregar.py` | O DuckDB lê do lake, trata e carrega o PostgreSQL | 1 a 6 min |
-| 04 | `04_validar.py` | 8 checagens de qualidade e reconciliação | 1 a 10 min |
+| 04 | `04_validar.py` | 11 checagens de qualidade e reconciliação | 1 a 10 min |
 | | `run_all.py` | 01 → 02 → 03 → 04, parando no primeiro erro | 5 a 20 min |
 
 - **Por que a faixa é larga:** a 03 e a 04 leem os brutos do lake. No caminho B, o MinIO fica atrás do proxy de portas do Docker Desktop, e a vazão oscila com a carga da máquina. No teste com um clone limpo, a 03 levou 6 min e a 04, 10 min. Em execuções anteriores, as duas ficaram perto de 1 min.
@@ -462,7 +462,7 @@ O que cada análise mostra e os principais achados: [docs/analises.md](docs/anal
 
 **Modelo:**
 
-- **`dim_ncm` no grão SH4:** a `NCM_SH.csv` tem uma linha por NCM. A dimensão fica com uma linha por SH4 (`DISTINCT`/`GROUP BY`), e a carga falha se um SH4 tiver mais de um nome, SH2 ou seção.
+- **`dim_ncm` no grão SH4:** a `NCM_SH.csv` tem uma linha por SH6. A dimensão fica com uma linha por SH4 (`DISTINCT`/`GROUP BY`), e a carga falha se um SH4 tiver mais de um nome, SH2 ou seção.
 - **PK natural nos fatos:** `(ano, mes, co_sh4, co_pais, co_mun)`, a chave única da fonte, em vez de um id artificial. Ela é o que torna a carga idempotente.
 - **Tipos:**
   - `co_sh4` em `CHAR(4)`;
@@ -495,7 +495,7 @@ O escopo é **o produto agrícola e o complexo soja (grão, farelo, óleo)**.
 Ficam de fora:
 
 - os SH4 mistos, como farinha de milho com outros cereais (1102), óleo de algodão com girassol (1512) e semente de algodão com outras oleaginosas (1207). Somam menos de 1% do valor dos incluídos;
-- os têxteis (capítulos 52 a 63), por serem produto industrializado.
+- os 58 SH4 têxteis, por serem produto industrializado: de 5204 a 5212 (linhas, fios e tecidos de algodão) e 49 SH4 dos capítulos 54 a 63 em que o algodão é um dos componentes.
 
 A busca dos candidatos, a lista de SH6 de cada SH4 e o FOB de cada exclusão estão em [docs/decisoes.md](docs/decisoes.md#seleção-dos-produtos-sh4). A configuração fica em `src/comex/produtos.py` e é verificada por `tests/test_produtos.py`. Para gerar de novo a evidência a partir da tabela oficial, rode `python -m comex.produtos`.
 
@@ -526,7 +526,7 @@ Um grep mais largo, como `AKIA|aws_secret`, acha só falsos positivos:
 ## Limitações e próximos passos
 
 - **Escopo dos produtos:**
-  - ficaram de fora os SH4 mistos (1102, 1512, 1207) e os têxteis de algodão (capítulos 52 a 63);
+  - ficaram de fora os SH4 mistos (1102, 1512, 1207) e os 58 SH4 têxteis ([5204 a 5212 e 49 SH4 dos capítulos 54 a 63](docs/decisoes.md#excluídos-têxteis-58-sh4));
   - um próximo passo seria ratear os mistos pela base nacional, que tem NCM de 8 dígitos mas não tem município.
 - **Município = domicílio fiscal:** a base não diz onde o produto foi colhido. Uma análise por região produtora precisaria de outra fonte, como a PAM do IBGE.
 - **Valores nominais:** o FOB está em dólares correntes, sem correção pela inflação, então comparações longas misturam preço e volume. O peso ajuda a separar os dois.

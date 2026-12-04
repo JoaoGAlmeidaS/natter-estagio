@@ -8,5 +8,3 @@ data/
 .streamlit/secrets.toml
 .ipynb_checkpoints/
 *.egg-info/
-docs/ROTEIRO.md
-CLAUDE.md

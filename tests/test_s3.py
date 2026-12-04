@@ -113,14 +113,26 @@ def test_garantir_bucket_propaga_erro_de_permissao():
             s3.garantir_bucket(cliente, LOCAL, BUCKET)
 
 
+DESTINO = s3.Destino(bucket=BUCKET, prefixo="maria_comex")
+# A sonda de "lake no ar" lista no máximo 1 objeto dentro do prefixo, nunca a conta inteira.
+SONDA = {"Bucket": BUCKET, "Prefix": "maria_comex/", "MaxKeys": 1}
+
+
+def _aguardar(settings, cliente):
+    s3.aguardar_lake(settings, timeout=5, intervalo=0, cliente=cliente, destino=DESTINO)
+
+
 def test_aguardar_lake_repete_enquanto_o_servico_inicializa():
     cliente = s3.get_client(LOCAL)
     with Stubber(cliente) as stub:
         stub.add_client_error(
-            "list_buckets", service_error_code="XMinioServerNotInitialized", http_status_code=503
+            "list_objects_v2",
+            service_error_code="XMinioServerNotInitialized",
+            http_status_code=503,
+            expected_params=SONDA,
         )
-        stub.add_response("list_buckets", {"Buckets": []})
-        s3.aguardar_lake(LOCAL, timeout=5, intervalo=0, cliente=cliente)
+        stub.add_response("list_objects_v2", {"KeyCount": 0}, SONDA)
+        _aguardar(LOCAL, cliente)
         stub.assert_no_pending_responses()
 
 
@@ -128,30 +140,62 @@ def test_aguardar_lake_aceita_acesso_negado_como_servico_no_ar():
     cliente = s3.get_client(LOCAL)
     with Stubber(cliente) as stub:
         stub.add_client_error(
-            "list_buckets", service_error_code="AccessDenied", http_status_code=403
+            "list_objects_v2",
+            service_error_code="AccessDenied",
+            http_status_code=403,
+            expected_params=SONDA,
         )
-        s3.aguardar_lake(LOCAL, timeout=5, intervalo=0, cliente=cliente)
+        _aguardar(LOCAL, cliente)
+
+
+def test_aguardar_lake_aceita_bucket_ainda_inexistente_no_minio():
+    # 00_preparar_lake.py espera o MinIO antes de criar o bucket.
+    cliente = s3.get_client(LOCAL)
+    with Stubber(cliente) as stub:
+        stub.add_client_error(
+            "list_objects_v2",
+            service_error_code="NoSuchBucket",
+            http_status_code=404,
+            expected_params=SONDA,
+        )
+        _aguardar(LOCAL, cliente)
 
 
 def test_aguardar_lake_desiste_na_hora_com_credencial_invalida():
     cliente = s3.get_client(LOCAL)
     with Stubber(cliente) as stub:
         stub.add_client_error(
-            "list_buckets", service_error_code="InvalidAccessKeyId", http_status_code=403
+            "list_objects_v2",
+            service_error_code="InvalidAccessKeyId",
+            http_status_code=403,
+            expected_params=SONDA,
         )
         with pytest.raises(ClientError, match="InvalidAccessKeyId"):
-            s3.aguardar_lake(LOCAL, timeout=5, intervalo=0, cliente=cliente)
+            _aguardar(LOCAL, cliente)
+
+
+def test_aguardar_lake_na_aws_so_consulta_dentro_do_prefixo():
+    # Com o Stubber, qualquer outra chamada (ex.: list_buckets, que listaria a conta inteira
+    # da Natter) ou outros parâmetros fazem o teste falhar.
+    cliente = s3.get_client(NATTER)
+    with Stubber(cliente) as stub:
+        stub.add_response("list_objects_v2", {"KeyCount": 0}, SONDA)
+        _aguardar(NATTER, cliente)
+        stub.assert_no_pending_responses()
+
+
+def test_modulo_s3_nao_lista_buckets():
+    assert ".list_buckets(" not in inspect.getsource(s3)
 
 
 def test_aguardar_lake_estoura_o_prazo_sem_servico():
     settings = replace(LOCAL, endpoint_url=f"http://127.0.0.1:{_porta_fechada()}")
     with pytest.raises(s3.LakeIndisponivel, match="docker compose up -d lake"):
-        s3.aguardar_lake(settings, timeout=0.5, intervalo=0.1)
+        s3.aguardar_lake(settings, timeout=0.5, intervalo=0.1, destino=DESTINO)
 
 
 # --- Ingestão (Fase 3): trava de prefixo, envio idempotente, listagem e comparação ---
 
-DESTINO = s3.Destino(bucket=BUCKET, prefixo="maria_comex")
 CSV = b'"CO_ANO";"CO_MES"\n"2010";"01"\n'
 SHA_CSV = hashlib.sha256(CSV).hexdigest()
 REL = "exportacoes/ano=2010/EXP_2010_MUN.csv"

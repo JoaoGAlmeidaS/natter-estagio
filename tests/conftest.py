@@ -85,8 +85,13 @@ class LakeFalso:
         }
         self.uploads.append(Key)
 
-    def list_buckets(self) -> dict:
-        return {"Buckets": [{"Name": self.bucket}]}
+    def list_objects_v2(self, Bucket: str, Prefix: str = "", MaxKeys: int = 1000) -> dict:  # noqa: N803
+        self._checar_bucket(Bucket, "ListObjectsV2")
+        chaves = sorted(k for k in self.objetos if k.startswith(Prefix))[:MaxKeys]
+        return {
+            "KeyCount": len(chaves),
+            "Contents": [{"Key": k, "Size": self.objetos[k]["bytes"]} for k in chaves],
+        }
 
     def get_paginator(self, nome: str) -> _Paginador:
         assert nome == "list_objects_v2"

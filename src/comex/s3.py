@@ -178,19 +178,27 @@ def aguardar_lake(
     timeout: float = 30.0,
     intervalo: float = 1.0,
     cliente: Any = None,
+    destino: Destino | None = None,
 ) -> None:
     """Espera o endpoint do lake responder (o MinIO leva alguns segundos para subir).
 
+    A sonda é uma listagem de no máximo 1 objeto **dentro do prefixo do projeto**, nunca
+    ``list_buckets``: na AWS, aquela listaria a conta inteira da Natter.
+
     Erro de conexão ou HTTP 5xx: tenta de novo até ``timeout``. Erro de credencial: sai na
-    hora. Qualquer outra resposta HTTP (ex.: AccessDenied) prova que o serviço está no ar.
+    hora. Qualquer outra resposta HTTP (ex.: AccessDenied, ou NoSuchBucket no MinIO antes de
+    ``garantir_bucket``) prova que o serviço está no ar.
     """
     s = settings or config.s3_settings()
+    destino = destino or Destino.do_config()
     # Uma tentativa por chamada: quem repete é este laço, que controla o prazo total.
     cliente = cliente or get_client(s, tentativas=1)
     limite = time.monotonic() + timeout
     while True:
         try:
-            cliente.list_buckets()
+            cliente.list_objects_v2(
+                Bucket=destino.bucket, Prefix=_prefixo_de_busca("", destino.prefixo), MaxKeys=1
+            )
             return
         except ClientError as erro:
             if _codigo(erro) in ERROS_DE_CREDENCIAL:
